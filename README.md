@@ -18,7 +18,7 @@ Think of it as a **panel of experts** looking at the same video:
 5. A **reviewer** checks that the AI's explanation matches its score, and asks again if they contradict.
 6. A **moderator** (the consensus engine) weighs everyone's opinion. It ignores any expert that couldn't do its job, then answers **AUTHENTIC**, **MANIPULATED** or **UNCERTAIN**, with a reason for each frame.
 
-On a 50-video test set it was right 88% of the time and wrongly flagged only 1 of 25 real videos. A typical answer takes about 3.4 seconds on a laptop. On Render's free tier, which gives the app only a small share of a CPU, a 13-second clip takes about 47-50 seconds (see [Production Safeguards](#production-safeguards-for-a-512-mb-host)).
+On a 50-video test set it was right 88% of the time and wrongly flagged only 1 of 25 real videos. Median analysis latency in that benchmark was 3.4 seconds per video on a laptop. On Render's free tier, which gives the app only a small share of a CPU, a 13-second clip takes about 47-50 seconds (see [Production Safeguards](#production-safeguards-for-a-512-mb-host)).
 
 ---
 
