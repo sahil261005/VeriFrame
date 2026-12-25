@@ -2,16 +2,9 @@ import cv2
 import numpy as np
 import logging
 from concurrent.futures import ThreadPoolExecutor
+import agents.faces as faces
 
 logger = logging.getLogger(__name__)
-
-# try to load mediapipe, print warning but dont crash if not installed
-try:
-    import mediapipe as mp
-    MEDIAPIPE_AVAILABLE = True
-except ImportError:
-    MEDIAPIPE_AVAILABLE = False
-    logger.warning("mediapipe not installed, face consistency checks will be skipped")
 
 # each keyframe comes with a "burst" of frames right after it (see preprocessing.extract_frames).
 # both checks only compare frames next to each other inside a burst, not keyframes a second apart,
@@ -24,12 +17,15 @@ SPIKE_RATIO = 3.0               # a jump that moves 3x more than the usual motio
 SPIKE_MIN_MAGNITUDE = 1.0       # skip spikes that are tiny anyway, in pixels at FLOW_WIDTH
 MIN_TRANSITIONS = 4
 
-# face points that barely move when someone talks or smiles, like eye corners, nose, nostrils and forehead
-RIGID_LANDMARKS = [33, 133, 362, 263, 168, 6, 197, 195, 5, 4, 1, 98, 327, 10]
-LEFT_EYE_OUTER, RIGHT_EYE_OUTER = 33, 263
-MIN_EYE_DISTANCE = 20.0         # in pixels, faces smaller than this just give noisy landmarks
+# YuNet gives 5 points per face. the eyes are the first two, we use their distance as the size of the face
+MIN_EYE_DISTANCE = 14.0         # in pixels, faces smaller than this just give noisy points
 MIN_FACE_RUN = 5                # need at least this many frames in a row with a face to measure jitter
-JITTER_THRESHOLD = 0.04         # jitter as a fraction of eye distance. real faces measured around 0.01, max 0.025
+JITTER_THRESHOLD = 0.09         # jitter as a fraction of eye distance. 99% of real clips outside the benchmark stay below this
+
+
+def spread(frames):
+    """three frames spread over the video"""
+    return frames[:: max(1, len(frames) // 3)][:3]
 
 
 def _gray_small(img):
@@ -44,7 +40,7 @@ def _is_scene_cut(a, b):
     return cv2.compareHist(ha, hb, cv2.HISTCMP_CORREL) < SCENE_CUT_CORRELATION
 
 
-def _burst_flow(frame):
+def burst_flow(frame):
     burst = frame.get("burst") or []
     if len(burst) < MIN_TRANSITIONS + 1:
         return None
@@ -87,7 +83,7 @@ def compute_optical_flow(frames):
     # look for sudden jumps in motion between frames, like spliced or dropped or glitchy frames
     results = []
     for frame in frames:
-        r = _burst_flow(frame)
+        r = burst_flow(frame)
         if r is not None:
             results.append(r)
     return results
@@ -110,21 +106,19 @@ def _similarity_align(src, dst):
     return (scale * (rot @ s.T)).T + mu_d
 
 
-def _burst_jitter(face_mesh, frame):
-    burst = frame.get("burst") or []
+def _burst_jitter(frame):
     shapes = []
     eye_dists = []
-    for img in burst:
-        h, w = img.shape[:2]
-        result = face_mesh.process(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
-        if not result.multi_face_landmarks:
+    for img in frame.get("burst") or []:
+        found = faces.find_faces(img)
+        if not found:
+            if not shapes:
+                return None  # no face in the first frame so nothing to track, saves checking the other 7
             shapes.append(None)
             continue
-        lm = result.multi_face_landmarks[0].landmark
-        pts = np.array([(lm[i].x * w, lm[i].y * h) for i in RIGID_LANDMARKS], dtype=np.float64)
+        pts = found[0][1]
         shapes.append(pts)
-        eye_dists.append(np.hypot(lm[LEFT_EYE_OUTER].x * w - lm[RIGHT_EYE_OUTER].x * w,
-                                  lm[LEFT_EYE_OUTER].y * h - lm[RIGHT_EYE_OUTER].y * h))
+        eye_dists.append(np.linalg.norm(pts[0] - pts[1]))
 
     # find the longest run of frames in a row that have a face
     best, run = [], []
@@ -159,27 +153,10 @@ def _burst_jitter(face_mesh, frame):
 
 
 def check_face_consistency(frames):
-    # track the rigid face landmarks across frames.
-    # a real face moves smoothly but face swaps usually make the landmarks jitter
-    if not MEDIAPIPE_AVAILABLE:
-        logger.info("skipping face consistency (mediapipe not available)")
-        return []
-
-    # static mode so each frame is detected on its own, tracking mode would smooth the jitter away
-    face_mesh = mp.solutions.face_mesh.FaceMesh(
-        static_image_mode=True,
-        max_num_faces=1,
-        min_detection_confidence=0.5
-    )
-    results = []
-    try:
-        for frame in frames:
-            r = _burst_jitter(face_mesh, frame)
-            if r is not None:
-                results.append(r)
-    finally:
-        face_mesh.close()
-    return results
+    # track the face points across frames.
+    # a real face moves smoothly but face swaps usually make the points jitter
+    # three bursts are enough, the motion specialist looks at the same ones
+    return [r for r in (_burst_jitter(frame) for frame in spread(frames)) if r is not None]
 
 
 def run_temporal_analysis(frames):

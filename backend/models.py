@@ -29,7 +29,7 @@ class AnalysisJob(Base):
     completed_at = Column(DateTime(timezone=True), nullable=True)
     
     # metrics
-    final_verdict = Column(String, nullable=True)  # AUTHENTIC, MANIPULATED, UNCERTAIN
+    final_verdict = Column(String, nullable=True)  # AUTHENTIC, AI_GENERATED, FACE_SWAP, ALTERED, UNCERTAIN. old jobs can have MANIPULATED
     confidence = Column(Float, nullable=True)
     is_partial_analysis = Column(Boolean, default=False)
 

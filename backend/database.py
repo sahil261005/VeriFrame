@@ -15,7 +15,8 @@ if is_sqlite:
 else:
     # supabase closes idle connections so we test each one before using it
     # and swap it out after 5 min so a request never gets a dead connection
-    engine = create_engine(config.DATABASE_URL, pool_pre_ping=True, pool_recycle=300)
+    # a paused supabase project never answers, without the timeout everything would hang
+    engine = create_engine(config.DATABASE_URL, pool_pre_ping=True, pool_recycle=300, connect_args={"connect_timeout": 10})
 
 # session factory
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)

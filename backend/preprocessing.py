@@ -84,6 +84,10 @@ def read_c2pa(file_path):
     if not generator and active.get("claim_generator_info"):
         generator = active["claim_generator_info"][0].get("name")
 
+    # certificates run out after a while, thats fine as long as the signed content wasnt changed
+    problems = {p.get("code") for p in store.get("validation_status") or []}
+    intact = state.lower() in ("valid", "trusted") or bool(problems) and problems <= {"signingCredential.expired", "signingCredential.untrusted"}
+
     source_types = set()
     for manifest in manifests.values():
         for assertion in manifest.get("assertions", []) or []:
@@ -96,7 +100,7 @@ def read_c2pa(file_path):
     result.update({
         "c2pa_present": True,
         # valid means the signature and hashes check out, trusted means the signer is also on a trust list
-        "c2pa_signature_valid": state.lower() in ("valid", "trusted"),
+        "c2pa_signature_valid": intact,
         "c2pa_trusted_signer": state.lower() == "trusted",
         "c2pa_ai_generated": any(t.rstrip("/").split("/")[-1].lower() in _AI_SOURCE_TYPES for t in source_types),
         "c2pa_generator": generator,
@@ -261,14 +265,41 @@ def validate_video(file_path):
         raise ValueError(f"video duration is {meta['duration']}s, which exceeds the 30-second limit")
 
     # frames get decoded one by one and shrunk to 480p so the decoder is what actually uses memory
-    # with one decoder thread: 720p +25mb, 1080p +48mb, 4k +167mb. 4k doesnt fit on a 512mb server
-    # the limit is on total pixels, about 1080p, so portrait and weird shaped screen recordings still work
-    max_pixels = int(os.environ.get("MAX_VIDEO_PIXELS", "2100000"))
+    # measured on linux with a 512mb limit: 1440p while other people upload and download pdfs peaks at 449mb. a 4k video
+    # from a phone takes 448mb all by itself, so that doesnt fit
+    # the limit is on total pixels, about 1440p, so portrait and weird shaped screen recordings still work
+    max_pixels = int(os.environ.get("MAX_VIDEO_PIXELS", "3700000"))
     w, h = meta.get("width", 0) or 0, meta.get("height", 0) or 0
     if w * h > max_pixels:
-        raise ValueError(f"video resolution is too high ({w}x{h}); please upload 1080p or lower")
+        raise ValueError(f"video resolution is too high ({w}x{h}); please upload 1440p or lower")
 
     return meta
+
+# the AI video detector needs a sharp 384x384 piece from the middle of the original frame. the 480p copy isnt enough,
+# a vertical phone video is only 270 pixels wide there and blowing it up again hides what the model looks for
+# every picture takes a few seconds on the free server. on 114 practice clips 4 were about as good as 16
+DETECTOR_FRAMES = 4
+DETECTOR_SHORT_SIDE = 440
+DETECTOR_CROP = 384
+
+
+def detector_crop(frame):
+    h, w = frame.shape[:2]
+    scale = DETECTOR_SHORT_SIDE / min(h, w)
+    size = (max(DETECTOR_SHORT_SIDE, round(w * scale)), max(DETECTOR_SHORT_SIDE, round(h * scale)))
+    resized = cv2.resize(frame, size, interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC)
+    y, x = (size[1] - DETECTOR_CROP) // 2, (size[0] - DETECTOR_CROP) // 2
+    return resized[y:y + DETECTOR_CROP, x:x + DETECTOR_CROP].copy()  # copy so the big frame can be freed
+
+
+def detail_crop(frame):
+    """the middle of the frame in its original size. shrinking hides the finest traces of a generator"""
+    h, w = frame.shape[:2]
+    if min(h, w) < DETECTOR_SHORT_SIDE:
+        return detector_crop(frame)  # too small to cut a piece out
+    y, x = (h - DETECTOR_CROP) // 2, (w - DETECTOR_CROP) // 2
+    return frame[y:y + DETECTOR_CROP, x:x + DETECTOR_CROP].copy()
+
 
 # how many frames in a row we grab after each keyframe for the temporal agent
 # and the width we store them at, kept small to save memory
@@ -280,7 +311,13 @@ def _resize_to_width(frame, width):
     h, w = frame.shape[:2]
     if w <= width:
         return frame
-    return cv2.resize(frame, (width, max(1, int(h * width / w))), interpolation=cv2.INTER_AREA)
+    size = (width, max(1, int(h * width / w)))
+    # INTER_AREA is only fast for whole steps like 2x or 3x. doing that first and the rest with the simple method looks
+    # the same and is about 10x faster. with INTER_AREA alone this took longer than decoding the whole video
+    step = w // width
+    if step > 1:
+        frame = cv2.resize(frame, (w // step, h // step), interpolation=cv2.INTER_AREA)
+    return cv2.resize(frame, size, interpolation=cv2.INTER_LINEAR)
 
 
 # pull sample frames with fast sequential grab since seeking in the container is slow
@@ -309,6 +346,12 @@ def extract_frames(file_path, interval=1.0, target_height=480, max_frames=6):
     else:
         target_indices = set(range(max(1, total_frames)))
 
+    # the AI video detector gets its own frames, spread evenly. each crop is stored with the keyframe before it
+    # it sees full detail and the whole picture in turns
+    detector_indices = sorted({i * total_frames // DETECTOR_FRAMES for i in range(DETECTOR_FRAMES)} if total_frames > 0 else target_indices)
+    detail_indices = detector_indices[::2]
+    last_detector_index = detector_indices[-1]
+
     # temporal stuff like flicker and landmark jitter only shows up between neighbouring frames
     # so each keyframe also gets a short burst of the frames right after it, about 30fps apart
     burst_stride = max(1, int(round(fps / 30.0)))
@@ -318,7 +361,7 @@ def extract_frames(file_path, interval=1.0, target_height=480, max_frames=6):
     frames = []
     current_idx = 0
     
-    while cap.isOpened() and (len(frames) < num_samples or active_bursts):
+    while cap.isOpened() and (len(frames) < num_samples or active_bursts or current_idx <= last_detector_index):
         # cap.grab() is really fast because it skips decoding frames we dont need
         grabbed = cap.grab()
         if not grabbed:
@@ -327,14 +370,20 @@ def extract_frames(file_path, interval=1.0, target_height=480, max_frames=6):
         is_target = current_idx in target_indices and len(frames) < num_samples
         burst_owners = [a for a in active_bursts if (current_idx - a) % burst_stride == 0]
             
-        if is_target or burst_owners:
+        is_detector_frame = current_idx in detector_indices
+        if is_target or burst_owners or is_detector_frame:
             ret, frame = cap.retrieve()
             if ret and frame is not None:
+                crop = None
+                if is_detector_frame:  # before the frame gets shrunk
+                    crop = detail_crop(frame) if current_idx in detail_indices else detector_crop(frame)
                 small = _resize_to_width(frame, BURST_WIDTH)
                 for a in burst_owners:
                     active_bursts[a]["burst"].append(small)
 
                 if is_target:
+                    # the agents can zoom in later, a jpeg of the original is about 10x smaller than the raw pixels
+                    full_jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 95])[1]
                     h, w = frame.shape[:2]
                     if h > target_height:
                         aspect = w / h
@@ -349,11 +398,16 @@ def extract_frames(file_path, interval=1.0, target_height=480, max_frames=6):
                         "frame_index": current_idx,
                         "timestamp": round(timestamp, 3),
                         "image": frame,
+                        "full_jpeg": full_jpeg,
+                        "detector_crops": [],
                         "noise_variance": round(noise_var, 8),
                         "burst": [small]
                     }
                     frames.append(keyframe)
                     active_bursts[current_idx] = keyframe
+
+                if crop is not None and frames:
+                    frames[-1]["detector_crops"].append({"timestamp": round(current_idx / fps, 3), "image": crop})
 
         # stop collecting for keyframes whose burst is complete
         for a in [a for a in active_bursts if current_idx - a >= burst_span]:
@@ -392,3 +446,18 @@ def extract_audio(file_path, output_path):
     except Exception as e:
         logger.error(f"failed to execute ffmpeg subprocess: {e}", exc_info=True)
         return None
+
+
+CLIP_SECONDS = 12
+
+
+def short_clip(file_path, output_path):
+    """saves the first seconds of the video with sound as mp4, for an AI model that can watch videos. returns if it worked"""
+    # copy means no new encoding, so it needs almost no time or memory. it also leaves out the metadata
+    cmd = ["ffmpeg", "-y", "-v", "error", "-i", file_path, "-t", str(CLIP_SECONDS), "-map_metadata", "-1", "-c", "copy", output_path]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, timeout=30)
+        return os.path.getsize(output_path) > 0
+    except (subprocess.SubprocessError, OSError) as e:
+        logger.warning(f"could not cut a clip: {e}")
+        return False

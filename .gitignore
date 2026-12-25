@@ -51,3 +51,7 @@ backend/model_gen_onnx/
 # evaluation set built by backend/download_benchmark.py (public datasets, re-downloadable)
 backend/benchmark/
 backend/evaluation_scores.csv
+
+# brag video output (generated, large)
+brag-output/
+brag-output-*/

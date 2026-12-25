@@ -1,5 +1,7 @@
-import os
+import html
 import logging
+
+import agents.judge as judge
 
 logger = logging.getLogger(__name__)
 
@@ -12,6 +14,32 @@ def _load_weasyprint():
     except Exception as err:
         logger.warning(f"weasyprint could not be imported: {err}. falling back to plain html report.")
         return None
+
+
+def _team_section(report_dict):
+    """what every agent on the team found and how the judge added it up"""
+    team = report_dict["team"]
+    esc = lambda text: html.escape(str(text))
+    cards = [("Lead investigator", [team["lead"]["first_impression"]])]
+    for f in team["findings"].values():
+        o, m = f.get("opinion"), f.get("measurement")
+        rows = [f"Question: {f['question']}"] if f.get("question") else []
+        average = ", average of two looks" if f.get("second_look") else ""
+        rows += [f"Opinion ({o['fake_score']:.2f}{average}): {o['summary']}"] if o else []
+        rows += [f"{m['name']}: {m['text']}"] if m else []
+        rows += [f"Tools used: {', '.join(t.replace('_', ' ') for t in f['tools'])}"] if f.get("tools") else []
+        rows += [f"Sent back by the skeptic: {f['second_look']}"] if f.get("second_look") else []
+        cards.append((f.get("title", "Source and sound"), rows or [f.get("summary") or f.get("error", "No result")]))
+    if team["skeptic"].get("summary"):
+        cards.append(("Skeptic", [team["skeptic"]["summary"]]))
+    cards.append(("Judge: evidence points (plus speaks for fake, minus for real)",
+                  [f"{e['points']:+.1f}  {e['source']}" for e in team["evidence"]]
+                  + [", ".join(f"{judge.LABELS[judge.VERDICTS[kind]]}: {score * 100:.0f} of 100" for kind, score in team["scores"].items())]))
+    body = "".join(
+        f'<div class="agent-card"><div class="agent-name">{esc(title)}</div>' + "".join(f"<div>{esc(r)}</div>" for r in rows) + "</div>"
+        for title, rows in cards
+    )
+    return f'<div class="section"><div class="section-title">How the team decided</div>{body}</div>'
 
 
 def generate_pdf(report_dict: dict) -> bytes:
@@ -49,7 +77,7 @@ def generate_pdf(report_dict: dict) -> bytes:
                 color: #fff;
                 margin-top: 15px;
             }}
-            .badge-manipulated {{
+            .badge-manipulated, .badge-ai_generated, .badge-face_swap, .badge-altered {{
                 background-color: #ef4444;
             }}
             .badge-authentic {{
@@ -110,10 +138,10 @@ def generate_pdf(report_dict: dict) -> bytes:
     <body>
         <div class="header">
             <h1>VeriFrame Analysis Report</h1>
-            <p>Video Analysis File: {report_dict.get('video_metadata', {}).get('filename', 'N/A')}</p>
+            <p>Video Analysis File: {html.escape(report_dict.get('video_metadata', {}).get('filename', 'N/A'))}</p>
             
             <div class="verdict-badge badge-{report_dict.get('verdict', 'UNCERTAIN').lower()}">
-                VERDICT: {report_dict.get('verdict', 'UNCERTAIN')} ({(report_dict.get('confidence', 0.0) * 100):.1f}% confidence)
+                VERDICT: {report_dict.get('verdict', 'UNCERTAIN').replace('_', ' ')} ({(report_dict.get('confidence', 0.0) * 100):.1f}% fake score)
             </div>
         </div>
 
@@ -130,7 +158,7 @@ def generate_pdf(report_dict: dict) -> bytes:
                 </tr>
                 <tr>
                     <th>FPS / Frame Count</th>
-                    <td>{report_dict.get('video_metadata', {}).get('fps', 0.0):.1f} / {report_dict.get('video_metadata', {}).get('frame_count', 0)} frames</td>
+                    <td>{report_dict.get('video_metadata', {}).get('fps', 0.0):.1f} / {report_dict.get('video_metadata', {}).get('total_frames', 0)} frames</td>
                 </tr>
                 <tr>
                     <th>Adversarial Robustness Score</th>
@@ -143,6 +171,9 @@ def generate_pdf(report_dict: dict) -> bytes:
             </table>
         </div>
 
+    """
+    # reports from before the team existed have agent_breakdown instead
+    html_content += _team_section(report_dict) if "team" in report_dict else f"""
         <div class="section">
             <div class="section-title">Agent Analysis Breakdown</div>
             
@@ -193,13 +224,13 @@ def generate_pdf(report_dict: dict) -> bytes:
     if frame_details:
         html_content += """
         <div class="section">
-            <div class="section-title">Frame-by-Frame Forensics (LLM Explanations)</div>
+            <div class="section-title">Frame-by-Frame Forensics Notes</div>
         """
         for ts, explanation in frame_details.items():
             html_content += f"""
             <div class="explanation-item">
                 <div class="timestamp">Frame Timestamp: {ts}s</div>
-                <div>{explanation}</div>
+                <div>{html.escape(str(explanation))}</div>
             </div>
             """
         html_content += "</div>"

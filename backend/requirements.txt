@@ -1,7 +1,6 @@
 opencv-python-headless==4.13.0.92
 numpy==2.0.2
 Pillow==11.3.0
-mediapipe==0.10.9
 langgraph==0.6.11
 # langgraph accepts any langchain-core version, so pin the one we tested with
 langchain-core==1.6.8

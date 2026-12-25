@@ -51,7 +51,10 @@ from agents.orchestrator import run_pipeline
 import cv2
 
 # create the db tables on startup
-database.create_tables()
+try:
+    database.create_tables()
+except Exception as e:  # start anyway, then the site works again as soon as the database is back
+    logger.error(f"could not reach the database at startup: {e}")
 
 def _client_ip(request: Request) -> str:
     """on render every request comes from their proxy so we use the ip it added to X-Forwarded-For"""
@@ -87,6 +90,7 @@ app.add_middleware(
 import threading
 import agents.visual_agent as visual_agent
 import agents.generative_agent as generative_agent
+import agents.faces as faces
 import agents.remote_detector as remote_detector
 
 
@@ -122,20 +126,20 @@ def _clear_old_uploads():
 
 @app.on_event("startup")
 def startup_event():
-    """load the onnx deepfake model into memory when the server boots"""
+    """clean up after the last run. the models arent loaded here, each one is loaded when its agent runs"""
     _fail_orphaned_jobs()
     _clear_old_uploads()
-    threading.Thread(target=visual_agent.load_model, daemon=True).start()
-    # wake up the hosted generative video detector since free hugging face spaces sleep when idle
+    # wake up the hosted detector service if one is set up
     threading.Thread(target=remote_detector.warm_up, daemon=True).start()
 
 
 @app.get("/health")
 @limiter.exempt
 def health_check():
-    """health check for the github actions keep-alive ping, also says if the onnx model is loaded.
+    """health check for the github actions keep-alive ping, also says if all the model files are there.
     its exempt from rate limiting so the pings never get blocked"""
-    model_loaded = visual_agent._onnx_session is not None
+    model_files = (visual_agent.ONNX_MODEL_PATH, generative_agent.MODEL_PATH, faces.MODEL_PATH)
+    models_ready = all(os.path.exists(path) for path in model_files)
 
     # touch the database too. the keep-alive job hits this every 5 min, so supabase sees activity
     # and doesnt pause the free project when nobody has used the site for a while
@@ -149,7 +153,7 @@ def health_check():
     finally:
         db.close()
 
-    return {"status": "ok", "service": "VeriFrame API", "model_loaded": model_loaded, "database": db_ok}
+    return {"status": "ok", "service": "VeriFrame API", "models_ready": models_ready, "database": db_ok}
 
 
 @app.post("/auth/register", response_model=schemas.TokenResponse)
@@ -246,9 +250,9 @@ def _process_video(job_id: str, temp_path: str, meta: dict):
             # otherwise a broken or empty video goes through all the agents with nothing to look at
             raise ValueError("could not read any frames from this video")
         
-        # 2. run the langgraph agents, we pass the video path too for the audio check
-        pipeline_output = run_pipeline(frames, meta, job_id=job_id, video_path=temp_path)
-        logger.info(f"langgraph pipeline completed for job {job_id}.")
+        # 2. run the team of agents, we pass the video path too for the sound check
+        report = run_pipeline(frames, meta, job_id=job_id, video_path=temp_path)
+        logger.info(f"the team finished job {job_id}.")
         
         # 3. load the job so we can save the results
         job = db.query(models.AnalysisJob).filter(models.AnalysisJob.id == job_id).first()
@@ -257,22 +261,9 @@ def _process_video(job_id: str, temp_path: str, meta: dict):
             event_bus.mark_failed(job_id)
             return
 
-        # 4. thumbnails of the frames the llm actually looked at so every thumbnail has a real explanation
-        llm_ts = set(pipeline_output.get("llm_frame_timestamps") or [])
-        if llm_ts:
-            flagged_frames = [f for f in frames if round(f["timestamp"], 3) in llm_ts]
-        else:
-            # llm got skipped or failed so just show the frames it would have gotten
-            from agents.llm_agent import pick_suspicious_frames
-            flagged_frames = pick_suspicious_frames(
-                pipeline_output.get("visual_flagged_frames", []),
-                pipeline_output.get("temporal_flagged_timestamps", []),
-                frames,
-                max_count=pipeline_output.get("llm_frame_count", 4),
-            )
-        
+        # 4. thumbnails of the keyframes, the specialists looked at all of them
         thumbnails_list = []
-        for f in flagged_frames:
+        for f in frames:
             ts = round(f["timestamp"], 3)
             img_array = f["image"]
             
@@ -292,14 +283,11 @@ def _process_video(job_id: str, temp_path: str, meta: dict):
         # 5. save the results on the job
         job.status = "completed"
         job.completed_at = datetime.utcnow()
-        job.final_verdict = pipeline_output.get("final_verdict", "UNCERTAIN")
-        job.confidence = pipeline_output.get("final_confidence", 0.0)
-        job.is_partial_analysis = any(status == "failed" for status in pipeline_output.get("agent_status", {}).values())
-        
-        report = pipeline_output.get("report", {})
-        if isinstance(report.get("performance"), dict):
-            report["performance"]["extract_seconds"] = extract_seconds
-            report["performance"]["total_seconds"] = round(time.perf_counter() - job_start, 3)
+        job.final_verdict = report["verdict"]
+        job.confidence = report["confidence"]
+        job.is_partial_analysis = report["is_partial_analysis"]
+        report["performance"]["extract_seconds"] = extract_seconds
+        report["performance"]["total_seconds"] = round(time.perf_counter() - job_start, 3)
         job.report_json = json.dumps(report)
         job.flagged_frame_thumbnails = json.dumps(thumbnails_list)
         
@@ -533,6 +521,7 @@ def get_report_pdf(
         )
         
     report_dict = json.loads(job.report_json) if job.report_json else {}
+    report_dict.setdefault("video_metadata", {})["filename"] = job.video_filename
     
     pdf_data = report.generate_pdf(report_dict)
     
