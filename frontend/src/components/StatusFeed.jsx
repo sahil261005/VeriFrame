@@ -1,65 +1,44 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Film, ScanFace, Activity, AudioWaveform, GitBranch, BrainCircuit, RefreshCw, Scale, Check, X, LoaderCircle, Minus, TriangleAlert, Terminal } from 'lucide-react';
+import { Film, Compass, Sparkles, ScanFace, Activity, FileSearch, ShieldQuestion, Scale, Check, X, LoaderCircle, Minus, TriangleAlert, Terminal } from 'lucide-react';
 import { analysisService } from '../api';
 
-// stages in graph order. match is part of the agent name the backend sends, rank is the order in the graph
-// visual temporal and audio share a rank since they run in parallel. weight is how much of the bar a stage gets
+// stages in graph order. match is the agent name the backend sends, rank is the order in the graph and the
+// specialists share one since they run at the same time. weight is how much of the bar a stage gets
 // and tau is how fast the bar creeps while it runs, in seconds
 const STAGES = [
-  { key: 'ingest', short: 'frames', name: 'Frame extraction', desc: 'Keyframes, motion bursts and C2PA check', icon: Film, rank: 0, weight: 8, tau: 3 },
-  { key: 'visual', short: 'visual', match: 'Visual Forensics', name: 'Visual agent', desc: 'Face-swap ViT on every keyframe', icon: ScanFace, rank: 1, weight: 12, tau: 6 },
-  { key: 'temporal', short: 'motion', match: 'Temporal Consistency', name: 'Temporal agent', desc: 'Optical flow and landmark jitter', icon: Activity, rank: 1, weight: 8, tau: 4 },
-  { key: 'audio', short: 'audio', match: 'Audio Forensics', name: 'Audio agent', desc: 'Spectral cutoff, cadence, lip-sync', icon: AudioWaveform, rank: 1, weight: 7, tau: 4 },
-  { key: 'router', short: 'route', match: 'Conditional Router', name: 'Router', desc: 'Picks the riskiest frames for the LLM', icon: GitBranch, rank: 2, weight: 3, tau: 1 },
-  { key: 'llm', short: 'LLM reasoning', match: 'Cognitive Reasoning', name: 'LLM reasoning', desc: 'Gemini (Groq fallback) explains each frame', icon: BrainCircuit, rank: 3, weight: 40, tau: 6 },
-  { key: 'reflection', short: 'reflect', match: 'Reflection', name: 'Reflection', desc: 'Audits the LLM for contradictions', icon: RefreshCw, rank: 4, weight: 7, tau: 2 },
-  { key: 'consensus', short: 'verdict', match: 'Consensus Engine', name: 'Consensus', desc: 'Weighted multi-agent verdict', icon: Scale, rank: 5, weight: 13, tau: 1 },
+  { key: 'ingest', short: 'frames', name: 'Frame extraction', desc: 'Keyframes, close-ups and signed labels', icon: Film, rank: 0, weight: 10, tau: 3 },
+  { key: 'lead', short: 'lead', match: 'Lead investigator', name: 'Lead investigator', desc: 'Decides who works on the case', icon: Compass, rank: 1, weight: 12, tau: 3 },
+  { key: 'generation', short: 'AI video', match: 'AI-generation specialist', name: 'AI-generation specialist', desc: 'Looks for AI video, with our own model', icon: Sparkles, rank: 2, weight: 24, tau: 6 },
+  { key: 'face', short: 'face', match: 'Face specialist', name: 'Face specialist', desc: 'Looks for swapped faces', icon: ScanFace, rank: 2, weight: 14, tau: 6 },
+  { key: 'motion', short: 'motion', match: 'Motion specialist', name: 'Motion specialist', desc: 'Checks how things move', icon: Activity, rank: 2, weight: 14, tau: 6 },
+  { key: 'source', short: 'source', match: 'Source and sound', name: 'Source and sound', desc: 'Reads credentials, checks the sound', icon: FileSearch, rank: 2, weight: 5, tau: 1 },
+  { key: 'skeptic', short: 'skeptic', match: 'Skeptic', name: 'Skeptic', desc: 'Challenges the findings, can send one back', icon: ShieldQuestion, rank: 3, weight: 14, tau: 3 },
+  { key: 'judge', short: 'judge', match: 'Judge', name: 'Judge', desc: 'Adds up the evidence', icon: Scale, rank: 4, weight: 7, tau: 1 },
 ];
 
 const finalState = (message) => {
-  if (/^(skipped|no audio)/i.test(message)) return 'skipped';
-  if (/^failed|synthesis failed/i.test(message)) return 'failed';
-  if (/^completed|passed|^verdict rendered/i.test(message)) return 'done';
+  if (/^skipped/i.test(message)) return 'skipped';
+  if (/^failed/i.test(message)) return 'failed';
+  if (/^completed/i.test(message)) return 'done';
   return null;
 };
 
+// every agent says "Completed", "Skipped" or "Failed" when its done, so its last message tells the state.
+// thats also why a specialist shows as running again when the skeptic sends it back
 function stageStates(events, completed) {
-  const states = {};
-  for (const stage of STAGES) {
-    if (!stage.match) continue;
-    const own = events.filter((e) => e.agent.includes(stage.match));
-    if (own.length === 0) states[stage.key] = 'pending';
-    else if (stage.key === 'router') states[stage.key] = 'done';
-    else states[stage.key] = finalState(own[own.length - 1].message) || 'active';
-  }
-  states.ingest = events.length > 0 ? 'done' : 'active';
-
-  // if a later stage started then everything before it must be done
-  const maxRank = Math.max(0, ...STAGES.filter((s) => states[s.key] !== 'pending').map((s) => s.rank));
-  for (const stage of STAGES) {
-    if (stage.rank < maxRank && (states[stage.key] === 'pending' || states[stage.key] === 'active')) {
-      states[stage.key] = 'done';
-    }
-    if (completed && (states[stage.key] === 'pending' || states[stage.key] === 'active')) {
-      states[stage.key] = 'done';
-    }
-  }
-
-  // reflection can send it back to the llm, so the last stage that sent something and isnt done is the
-  // one running now, and everything after it already finished its pass
-  const last = events[events.length - 1];
-  const lastStage = last && STAGES.find((s) => s.match && last.agent.includes(s.match));
-  if (!completed && lastStage && !finalState(last.message) && lastStage.key !== 'router') {
-    states[lastStage.key] = 'active';
-    for (const stage of STAGES) {
-      if (stage.rank > lastStage.rank && states[stage.key] === 'active') states[stage.key] = 'done';
-    }
+  const started = Math.max(0, ...STAGES.filter((s) => events.some((e) => e.agent === s.match)).map((s) => s.rank));
+  const states = { ingest: events.length > 0 || completed ? 'done' : 'active' };
+  for (const stage of STAGES.slice(1)) {
+    const last = events.filter((e) => e.agent === stage.match).pop();
+    if (last) states[stage.key] = finalState(last.message) || (completed ? 'done' : 'active');
+    // the lead didnt send this one, we know once a later stage has started
+    else states[stage.key] = completed || stage.rank < started ? 'skipped' : 'pending';
   }
   return states;
 }
 
-const STATE_LABEL = { pending: 'queued', active: 'running', done: 'done', skipped: 'skipped', failed: 'failed' };
+const STATE_LABEL = { pending: 'queued', active: 'running', done: 'done', skipped: 'not needed', failed: 'failed' };
 
 function StatusFeed({ jobId, onAnalysisComplete }) {
   const [error, setError] = useState('');
@@ -123,7 +102,7 @@ function StatusFeed({ jobId, onAnalysisComplete }) {
     let fill = 0;
     if (state === 'done' || state === 'skipped' || state === 'failed') fill = 1;
     else if (state === 'active') {
-      const first = stage.match ? events.find((e) => e.agent.includes(stage.match)) : null;
+      const first = stage.match ? events.find((e) => e.agent === stage.match) : null;
       const elapsed = Math.max(0, now - (first ? first.t : startTime)) / 1000;
       fill = 0.9 * (1 - Math.exp(-elapsed / stage.tau));
     }
@@ -215,7 +194,7 @@ function StatusFeed({ jobId, onAnalysisComplete }) {
 
       <div className="run-grid">
         <div className="card">
-          <div className="section-title"><h2>Agent graph</h2><span className="label">{Object.values(states).filter((v) => v !== 'pending' && v !== 'active').length} / {STAGES.length} finished</span></div>
+          <div className="section-title"><h2>The team</h2><span className="label">{Object.values(states).filter((v) => v !== 'pending' && v !== 'active').length} / {STAGES.length} finished</span></div>
           <div className="stepper">
             {STAGES.map((stage) => {
               const state = states[stage.key];

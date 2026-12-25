@@ -1,16 +1,17 @@
 import React, { useState, useRef } from 'react';
-import { CloudUpload, FileVideo, ScanFace, Activity, AudioWaveform, BadgeCheck, BrainCircuit, Scale, TriangleAlert, X } from 'lucide-react';
+import { CloudUpload, FileVideo, ScanFace, Activity, BadgeCheck, Scale, TriangleAlert, X, Compass, Sparkles, ShieldQuestion } from 'lucide-react';
 import { analysisService } from '../api';
 
 const MAX_UPLOAD_MB = 50; // has to match MAX_UPLOAD_MB in the backend
 
 const CHECKS = [
-  { icon: ScanFace, name: 'Face-swap detector', desc: 'Vision Transformer on each keyframe', tech: 'ViT · ONNX' },
-  { icon: Activity, name: 'Motion consistency', desc: 'Flicker and landmark jitter between frames', tech: 'optical flow' },
-  { icon: AudioWaveform, name: 'Audio and lip-sync', desc: 'Synthetic-voice cues, mouth-to-voice timing', tech: 'spectral' },
-  { icon: BadgeCheck, name: 'Content Credentials', desc: 'Signed "made by AI" labels inside the file', tech: 'C2PA' },
-  { icon: BrainCircuit, name: 'Vision LLM', desc: 'Explains what looks wrong in the riskiest frames', tech: 'Gemini · Groq' },
-  { icon: Scale, name: 'Consensus', desc: 'Weighs the evidence; says Uncertain when it is thin', tech: 'LangGraph' },
+  { icon: Compass, name: 'Lead investigator', desc: 'Looks at your video and decides who works on it', tech: 'Gemini · Groq' },
+  { icon: Sparkles, name: 'AI-generation specialist', desc: 'Looks for AI-made video, backed by our own trained model', tech: 'ViT · ONNX' },
+  { icon: ScanFace, name: 'Face specialist', desc: 'Zooms into faces and checks for swaps', tech: 'ViT · ONNX' },
+  { icon: Activity, name: 'Motion specialist', desc: 'Checks frame by frame how things move', tech: 'optical flow' },
+  { icon: BadgeCheck, name: 'Source and sound', desc: 'Reads signed "made by AI" labels and checks the audio', tech: 'C2PA' },
+  { icon: ShieldQuestion, name: 'Skeptic', desc: 'Challenges the findings and can send a specialist back', tech: 'LangGraph' },
+  { icon: Scale, name: 'Judge', desc: 'Adds up the evidence; says Uncertain when it is thin', tech: 'fixed rules' },
 ];
 
 function Upload({ onUploadSuccess }) {
@@ -85,8 +86,8 @@ function Upload({ onUploadSuccess }) {
         <span className="label">New case</span>
         <h1>Check a video before you <em>trust</em> it.</h1>
         <p className="intake-lede">
-          Six forensic checks run on your clip. Each one reports its own evidence, and VeriFrame
-          explains its verdict frame by frame.
+          A team of agents investigates your clip. A lead assigns the work, specialists look for
+          evidence, a skeptic challenges them, and a judge adds it all up.
         </p>
         <div className="checks">
           {CHECKS.map(({ icon: Icon, name, desc, tech }) => (
@@ -145,7 +146,7 @@ function Upload({ onUploadSuccess }) {
               <div style={{ fontSize: '15px' }}>
                 <strong>Choose a video</strong> <span className="muted">or drop it here</span>
               </div>
-              <div className="muted" style={{ fontSize: '13px', marginTop: '6px' }}>Up to 30 seconds and 1080p</div>
+              <div className="muted" style={{ fontSize: '13px', marginTop: '6px' }}>Up to 30 seconds and 1440p</div>
             </div>
           )}
 

@@ -1,5 +1,5 @@
 import React from 'react';
-import { ScanFace, Activity, AudioWaveform, BrainCircuit, BadgeCheck, TriangleAlert, ShieldAlert, FileSearch } from 'lucide-react';
+import { ScanFace, Activity, AudioWaveform, BrainCircuit, BadgeCheck, TriangleAlert, ShieldAlert, FileSearch, Sparkles } from 'lucide-react';
 import ThresholdMeter from './ThresholdMeter';
 
 const STATUS_BADGE = {
@@ -29,7 +29,7 @@ function AgentCard({ icon: Icon, title, status, badgeText, description, scoreLab
         <span>{scoreLabel}</span>
         <strong style={{ color: hasScore ? scoreColor(score) : 'var(--text-muted)' }}>{hasScore ? score.toFixed(2) : 'N/A'}</strong>
       </div>
-      {hasScore ? <ThresholdMeter score={score} color={scoreColor(score)} compact /> : <div className="meter" style={{ height: '6px', opacity: 0.45 }} />}
+      {hasScore ? <ThresholdMeter score={score} color={scoreColor(score)} old compact /> : <div className="meter" style={{ height: '6px', opacity: 0.45 }} />}
       {footnote && <div className="muted" style={{ fontSize: '11.5px' }}>{footnote}</div>}
     </div>
   );
@@ -70,14 +70,17 @@ function ProvenanceCard({ provenance }) {
   );
 }
 
+// reports from before the agent team, new ones use TeamBoard
 function AgentBreakdown({ breakdown, isPartial }) {
   const visual = breakdown?.visual_agent || {};
   const temporal = breakdown?.temporal_agent || {};
   const audio = breakdown?.audio_agent || {};
+  const generative = breakdown?.generative_agent || {};
   const llm = breakdown?.llm_agent || {};
   const provenance = breakdown?.provenance_agent || {};
-  // backend skips the face swap model if signed C2PA credentials already say its AI made
-  const visualSkippedForC2pa = visual.status === 'skipped' && provenance.c2pa_ai_generated && provenance.c2pa_signature_valid;
+  // backend skips the image models if signed C2PA credentials already say its AI made
+  const signedAsAi = provenance.c2pa_ai_generated && provenance.c2pa_signature_valid;
+  const visualSkippedForC2pa = visual.status === 'skipped' && signedAsAi;
 
   // reasoning starts with "<provider> ...analyzed N frames (Tools: ...)"
 // and the gemini summary comes after the "): " part
@@ -127,6 +130,17 @@ function AgentBreakdown({ breakdown, isPartial }) {
             : 'Face-swap detector (ViT) on frames that contain a face. It is not built to spot fully AI-generated video.'}
           scoreLabel="Face-swap score"
           score={ran(visual) ? visual.score || 0 : undefined}
+        />
+        <AgentCard
+          icon={Sparkles}
+          title="AI-video detector"
+          status={generative.status}
+          badgeText={generative.status === 'skipped' && signedAsAi ? 'Not needed' : undefined}
+          description={generative.status === 'skipped' && signedAsAi
+            ? 'Skipped to save time: the signed C2PA credentials already prove this video is AI-generated.'
+            : 'Our own fine-tuned vision model, looking for traces of AI video generators. A high score counts against the video. A low score does not prove it is real.'}
+          scoreLabel="AI-video score"
+          score={ran(generative) ? generative.score || 0 : undefined}
         />
         <AgentCard
           icon={Activity}

@@ -4,19 +4,34 @@ import { ArrowLeft, Download } from 'lucide-react';
 import ThresholdMeter from './ThresholdMeter';
 import { analysisService } from '../api';
 import AgentBreakdown from './AgentBreakdown';
+import TeamBoard from './TeamBoard';
 import FrameGallery from './FrameGallery';
 
 const VERDICTS = {
   AUTHENTIC: { label: 'Authentic', color: 'var(--ok)', soft: 'var(--ok-soft)',
-    summary: 'No agent found convincing evidence of manipulation.' },
+    summary: 'The team found no convincing evidence that this video is fake.' },
+  AI_GENERATED: { label: 'AI-generated', color: 'var(--bad)', soft: 'var(--bad-soft)',
+    summary: 'The evidence says this video was made by an AI video generator.' },
+  FACE_SWAP: { label: 'Face swap', color: 'var(--bad)', soft: 'var(--bad-soft)',
+    summary: 'The evidence says a face in this video was swapped or changed.' },
+  ALTERED: { label: 'Altered', color: 'var(--bad)', soft: 'var(--bad-soft)',
+    summary: 'The evidence says this footage was changed after it was recorded.' },
+  // only in reports from before the agent team
   MANIPULATED: { label: 'Manipulated', color: 'var(--bad)', soft: 'var(--bad-soft)',
     summary: 'The agents found strong evidence that this video is AI-generated or altered.' },
   UNCERTAIN: { label: 'Uncertain', color: 'var(--warn)', soft: 'var(--warn-soft)',
     summary: 'The evidence is mixed or incomplete, so VeriFrame does not call it either way.' },
 };
 
-// bar showing how long each stage took, frame extraction plus each langgraph node
+// bar showing how long each agent worked. specialists run at the same time so this adds up to more than the total
 const STAGE_META = {
+  lead: { label: 'Lead', color: '#7c8088' },
+  generation: { label: 'AI-generation', color: '#a15c07' },
+  face: { label: 'Face', color: '#4a4e55' },
+  motion: { label: 'Motion', color: '#17191c' },
+  source: { label: 'Source and sound', color: '#d8d3c6' },
+  skeptic: { label: 'Skeptic', color: '#c2410c' },
+  judge: { label: 'Judge', color: '#b9b4a6' },
   extract: { label: 'Frame extraction', color: '#b9b4a6' },
   cv_parallel: { label: 'CV agents', color: '#4a4e55' },
   llm: { label: 'LLM', color: '#17191c' },
@@ -147,10 +162,10 @@ function ResultsDashboard() {
         </div>
         <div className="verdict-side">
           <div>
-            <span className="label">Manipulation score</span>
+            <span className="label">Fake score</span>
             <div className="verdict-score" style={{ marginTop: '8px' }}>{scorePct}<small>/ 100</small></div>
           </div>
-          <ThresholdMeter score={data.confidence || 0} color={verdict.color} />
+          <ThresholdMeter score={data.confidence || 0} color={verdict.color} old={!report.team} />
         </div>
       </div>
 
@@ -182,7 +197,9 @@ function ResultsDashboard() {
         </div>
       )}
 
-      <AgentBreakdown breakdown={report.agent_breakdown} isPartial={data.is_partial_analysis} />
+      {report.team
+        ? <TeamBoard team={report.team} isPartial={data.is_partial_analysis} />
+        : <AgentBreakdown breakdown={report.agent_breakdown} isPartial={data.is_partial_analysis} />}
       <FrameGallery thumbnails={thumbnails} explanations={report.frame_level_details} />
     </div>
   );

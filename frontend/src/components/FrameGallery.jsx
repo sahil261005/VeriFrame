@@ -16,19 +16,19 @@ function FrameGallery({ thumbnails, explanations }) {
     const tsVal = Number(item.timestamp);
     // keys can be "1.333" or "1.333s" so we match within 0.15s to deal with rounding
     const matchedKey = Object.keys(explanations || {}).find((key) => Math.abs(parseFloat(key) - tsVal) < 0.15);
-    const explanation = matchedKey && explanations[matchedKey] ? explanations[matchedKey] : 'No LLM explanation is available for this frame.';
+    const explanation = matchedKey && explanations[matchedKey] ? explanations[matchedKey] : 'Nothing noted for this frame.';
     return { ...item, explanation };
   });
 
   return (
     <div className="card">
       <div className="section-title">
-        <h2>Frames the LLM reviewed</h2>
+        <h2>Frames the team looked at</h2>
         {frames.length > 0 && <span className="label">select a frame for the full note</span>}
       </div>
 
       {frames.length === 0 ? (
-        <p className="muted" style={{ fontSize: '13px' }}>No frames were sent to the LLM.</p>
+        <p className="muted" style={{ fontSize: '13px' }}>No frames were saved.</p>
       ) : (
         <div className="frame-grid">
           {frames.map((frame, idx) => (
@@ -60,7 +60,7 @@ function FrameGallery({ thumbnails, explanations }) {
               alt={`Frame at ${selectedFrame.timestamp}s`}
               style={{ width: '100%', maxHeight: '340px', objectFit: 'contain', borderRadius: '4px', background: '#111', marginBottom: '14px' }}
             />
-            <div className="label" style={{ marginBottom: '6px' }}>LLM forensic note</div>
+            <div className="label" style={{ marginBottom: '6px' }}>Specialist's note</div>
             <p style={{ fontSize: '14px', lineHeight: 1.6, color: 'var(--text-primary)' }}>{selectedFrame.explanation}</p>
           </div>
         </div>,
