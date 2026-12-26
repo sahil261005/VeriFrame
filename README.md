@@ -1,6 +1,6 @@
 # VeriFrame: Multi-Agent Video Forensics & Deepfake Detection Platform
 
-VeriFrame is an explainable multi-agent system that decides whether a video is authentic, a face-swap deepfake, or fully AI-generated (Sora, Veo, Kling, Wan and similar). Instead of one black-box score, a team of specialist agents each examine a different kind of evidence. A LangGraph state graph coordinates them, and a consensus engine combines their findings into a verdict with per-frame explanations.
+VeriFrame is an explainable multi-agent system that decides whether a video is authentic, a face-swap deepfake, or fully AI-generated (Sora, Veo, Kling, Wan and similar). Instead of one black-box score, each specialist agent examines a different kind of evidence. A LangGraph state graph coordinates them, and a consensus engine combines their findings into a verdict with per-frame explanations.
 
 **Deployed architecture:** React frontend on Vercel, FastAPI backend on Render, Postgres on Supabase, with Gemini and Groq as the reasoning APIs. An optional AI-generation detector (client code in `generative_agent.py` / `remote_detector.py`, expecting an external scoring service) is **not part of the deployed configuration** (see the ablation below for why).
 
