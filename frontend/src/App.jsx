@@ -1,80 +1,32 @@
-import React, { useState } from 'react';
-import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
-import Navbar from './components/Navbar';
-import Login from './components/Login';
-import Register from './components/Register';
-import Upload from './components/Upload';
-import StatusFeed from './components/StatusFeed';
-import ResultsDashboard from './components/ResultsDashboard';
-import { authService } from './api';
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
+import Nav from './Nav'
+import Landing from './landing/Landing'
+import { Login, Register } from './pages/Account'
+import Scan from './pages/Scan'
+import Live from './pages/Live'
+import Report from './pages/Report'
+import { authService } from './api'
+import './pages/pages.css'
 
 // only lets logged in users through
-const ProtectedRoute = ({ children }) => {
-  if (!authService.isAuthenticated()) {
-    return <Navigate to="/login" replace />;
-  }
-  return children;
-};
+const Private = ({ children }) => (authService.isAuthenticated() ? children : <Navigate to="/login" replace />)
 
 // if youre already logged in theres no point showing login/register
-const PublicRoute = ({ children }) => {
-  if (authService.isAuthenticated()) {
-    return <Navigate to="/" replace />;
-  }
-  return children;
-};
+const Public = ({ children }) => (authService.isAuthenticated() ? <Navigate to="/scan" replace /> : children)
 
-function App() {
-  const [activeJobId, setActiveJobId] = useState(null);
-  
+export default function App() {
   return (
-    <Router>
-      <div className="app-container">
-        <Navbar />
-        <main className="main-content">
-          <Routes>
-            {/* login and register */}
-            <Route path="/login" element={
-              <PublicRoute>
-                <Login />
-              </PublicRoute>
-            } />
-            <Route path="/register" element={
-              <PublicRoute>
-                <Register />
-              </PublicRoute>
-            } />
-
-            {/* home page, upload a video or watch the current scan */}
-            <Route path="/" element={
-              <ProtectedRoute>
-                {activeJobId ? (
-                  <StatusFeed 
-                    jobId={activeJobId} 
-                    onAnalysisComplete={(id) => {
-                      setActiveJobId(null);
-                    }} 
-                  />
-                ) : (
-                  <Upload onUploadSuccess={(id) => setActiveJobId(id)} />
-                )}
-              </ProtectedRoute>
-            } />
-
-            {/* results for one scan */}
-            <Route path="/analysis/:jobId" element={
-              <ProtectedRoute>
-                <ResultsDashboard />
-              </ProtectedRoute>
-            } />
-
-            {/* anything else just goes home */}
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
-        </main>
-      </div>
-    </Router>
-  );
+    <BrowserRouter>
+      <Nav />
+      <Routes>
+        <Route path="/" element={<Landing />} />
+        <Route path="/login" element={<Public><Login /></Public>} />
+        <Route path="/register" element={<Public><Register /></Public>} />
+        <Route path="/scan" element={<Private><Scan /></Private>} />
+        <Route path="/scan/:jobId" element={<Private><Live /></Private>} />
+        <Route path="/analysis/:jobId" element={<Private><Report /></Private>} />
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </BrowserRouter>
+  )
 }
-
-export default App;

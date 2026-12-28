@@ -86,6 +86,10 @@ export const analysisService = {
     return response.data;
   },
 
+  async saveTruth(jobId, truth) {
+    await api.post(`/analysis/${jobId}/truth`, { truth });
+  },
+
   async getPDFReport(jobId) {
     const response = await api.get(`/report/${jobId}/pdf`, {
       responseType: 'blob',
