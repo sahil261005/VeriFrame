@@ -18,4 +18,9 @@ export default defineConfig([
       parserOptions: { ecmaFeatures: { jsx: true } },
     },
   },
+  {
+    // the 3D objects are changed in place, react would be too slow for that
+    files: ['src/three/**'],
+    rules: { 'react-hooks/immutability': 'off', 'react-hooks/refs': 'off' },
+  },
 ])

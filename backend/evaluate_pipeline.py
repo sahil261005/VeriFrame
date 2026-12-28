@@ -12,6 +12,8 @@ for _var in ("LANGCHAIN_TRACING_V2", "LANGCHAIN_TRACING", "LANGSMITH_TRACING"):
     os.environ[_var] = "false"
 
 from agents.orchestrator import run_pipeline
+from agents.case import Case
+import agents.judge as judge
 import preprocessing
 
 logging.basicConfig(
@@ -20,7 +22,43 @@ logging.basicConfig(
 )
 logger = logging.getLogger("evaluate_pipeline")
 
-def run_evaluation(test_dir, labels_json_path, scores_csv_path=None):
+FAKE = tuple(judge.VERDICTS.values())
+
+
+def without(findings, part):
+    """a copy of the evidence with one agent taken out, to see what it adds to the team"""
+    findings = {name: dict(f) for name, f in findings.items()}
+    if part == "skeptic":  # without the skeptic nobody would have looked twice
+        for f in findings.values():
+            f["opinion"] = f.get("first_opinion") or f.get("opinion")
+            f.pop("second_look", None)
+    elif part == "all opinions":
+        findings = {name: {**f, "opinion": None} for name, f in findings.items()}
+    else:
+        name, key = part
+        findings[name] = {**findings.get(name, {}), key: None}
+    return findings
+
+
+def print_ablation(runs):
+    """judges the saved evidence again without each agent, no new llm calls needed"""
+    parts = {
+        "whole team": None, "without the skeptic": "skeptic", "without any llm opinion": "all opinions",
+        "without our AI-video model": ("generation", "measurement"), "without the AI-generation specialist": ("generation", "opinion"),
+        "without the face-swap model": ("face", "measurement"), "without the face specialist": ("face", "opinion"),
+        "without the motion specialist": ("motion", "opinion"),
+    }
+    print("Ablation: fakes flagged / real videos flagged")
+    for label, part in parts.items():
+        flagged = {"MANIPULATED": 0, "AUTHENTIC": 0}
+        for truth, metadata, team in runs:
+            findings = without(team["findings"], part) if part else team["findings"]
+            critique = None if part == "skeptic" else team["skeptic"]
+            flagged[truth] += judge.decide(Case([], metadata), findings, critique)[0] in FAKE
+        print(f"  {label:38s} {flagged['MANIPULATED']:3d} / {flagged['AUTHENTIC']}")
+
+
+def run_evaluation(test_dir, labels_json_path, scores_csv_path=None, ignore_label=False):
     """
     runs the pipeline on a folder of test videos and compares it to a labels json that maps
     filenames to "AUTHENTIC" or "MANIPULATED". a label can also have a category for per group results like
@@ -39,7 +77,7 @@ def run_evaluation(test_dir, labels_json_path, scores_csv_path=None):
 
     logger.info(f"Loaded {len(ground_truth)} video labels for evaluation.")
     
-    results = []
+    results, runs = [], []
     tp, fp, tn, fn = 0, 0, 0, 0
     start_time = time.time()
 
@@ -61,37 +99,38 @@ def run_evaluation(test_dir, labels_json_path, scores_csv_path=None):
             # 1. preprocessing, same as main.process_video_task so the numbers match production
             video_start = time.perf_counter()
             metadata = preprocessing.get_video_metadata(video_path)
+            c2pa_ai_generated = metadata["provenance"].get("c2pa_ai_generated", False)
+            if ignore_label:
+                metadata["provenance"] = {}
             frames = preprocessing.extract_frames(video_path, interval=1.0, target_height=480, max_frames=6)
 
             # 2. run the agent graph, the original file is passed for the audio check like in production
             output = run_pipeline(frames, metadata, video_path=video_path)
             video_seconds = time.perf_counter() - video_start
-            perf = output.get("performance", {})
+            perf, team = output["performance"], output["team"]
+            runs.append((true_label, metadata, team))
 
-            predicted_verdict = output.get("final_verdict", "UNCERTAIN")
-            confidence = output.get("final_confidence", 0.0)
+            # the labels only say fake or not, so every kind of fake counts as MANIPULATED here
+            predicted_verdict = "MANIPULATED" if output["verdict"] in FAKE else output["verdict"]
+            confidence = output["confidence"]
 
             logger.info(f"Result for {filename}: Predicted {predicted_verdict} (Conf: {confidence*100:.1f}%)")
             
-            status = output.get("agent_status", {})
+            scores = {}
+            for name in judge.OPINION_WEIGHTS:
+                finding = team["findings"].get(name) or {}
+                scores[f"{name}_model"] = (finding.get("measurement") or {}).get("score")
+                scores[f"{name}_opinion"] = (finding.get("opinion") or {}).get("fake_score")
             results.append({
                 "filename": filename,
                 "category": category,
                 "truth": true_label,
                 "prediction": predicted_verdict,
+                "verdict": output["verdict"],
                 "confidence": confidence,
-                # per agent scores so the fusion weights and thresholds can be tuned on labelled data
-                "visual_score": output.get("visual_score", 0.0),
-                "visual_status": status.get("visual", ""),
-                "temporal_score": output.get("temporal_score", 0.0),
-                "temporal_status": status.get("temporal", ""),
-                "audio_score": output.get("audio_score", 0.0),
-                "audio_status": status.get("audio", ""),
-                "llm_score": output.get("llm_score", 0.0),
-                "llm_status": status.get("llm", ""),
-                "generative_score": output.get("generative_score", 0.0),
-                "generative_status": status.get("generative", ""),
-                "c2pa_ai_generated": metadata.get("provenance", {}).get("c2pa_ai_generated", False),
+                **scores,
+                "sent_back": team["skeptic"].get("send_back", ""),
+                "c2pa_ai_generated": c2pa_ai_generated,
                 "seconds": round(video_seconds, 3),
                 "llm_calls": perf.get("llm_calls", 0),
                 "llm_input_tokens": perf.get("llm_input_tokens", 0),
@@ -174,6 +213,8 @@ def run_evaluation(test_dir, labels_json_path, scores_csv_path=None):
             print(f"LLM cost per video:   ${statistics.mean(costs):.5f}")
         else:
             print("LLM cost per video:   set GEMINI_INPUT_USD_PER_M / GEMINI_OUTPUT_USD_PER_M (and GROQ_*) to compute")
+    print("-"*50)
+    print_ablation(runs)
     print("="*50 + "\n")
 
 if __name__ == "__main__":
@@ -183,6 +224,7 @@ if __name__ == "__main__":
     parser.add_argument("--labels", default="test_labels.json", help="Path to JSON file containing file-to-label map")
     parser.add_argument("--scores-csv", default="evaluation_scores.csv", help="Where to write per-video, per-agent scores")
     
+    parser.add_argument("--ignore-label", action="store_true", help="Hide signed AI labels from the team, so only the pictures count")
     args = parser.parse_args()
     
     # if theres no test data yet just print how to set it up
@@ -195,4 +237,4 @@ if __name__ == "__main__":
         print(f"3. Run: python evaluate_pipeline.py --dir {args.dir} --labels {args.labels}")
         print("!"*60 + "\n")
     else:
-        run_evaluation(args.dir, args.labels, args.scores_csv)
+        run_evaluation(args.dir, args.labels, args.scores_csv, args.ignore_label)

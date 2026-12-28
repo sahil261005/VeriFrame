@@ -1,3 +1,4 @@
+import ctypes
 import os
 
 # config settings for the backend
@@ -52,6 +53,13 @@ def _allowed_cpus():
         pass
     return os.cpu_count() or 1
 
+
+# linux gives every thread its own pool of memory, up to 8 per core of the host. on a big shared server a lot of memory
+# gets stuck in there, with 2 pools it doesnt
+try:
+    ctypes.CDLL("libc.so.6").mallopt(-8, 2)  # -8 is M_ARENA_MAX
+except (OSError, AttributeError):
+    pass  # not linux
 
 # threads for onnx runtime, opencv and blas. without a limit each one starts a thread per visible core and on a
 # host with only part of a cpu they just fight each other. the cv stage was about 100x slower on render

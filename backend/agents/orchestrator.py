@@ -7,582 +7,255 @@ for _var in ("LANGCHAIN_TRACING_V2", "LANGCHAIN_TRACING", "LANGSMITH_TRACING"):
 for _var in ("LANGCHAIN_API_KEY", "LANGSMITH_API_KEY"):
     os.environ.pop(_var, None)
 
-from langgraph.graph import StateGraph, START, END
-from agents.state import VeriFrameState
-import agents.visual_agent as visual_agent
-import agents.temporal_agent as temporal_agent
-import agents.audio_agent as audio_agent
-import agents.generative_agent as generative_agent
-import agents.llm_agent as llm_agent
-import agents.synthesis_agent as synthesis_agent
-import agents.reflection_agent as reflection_agent
-import agents.event_bus as event_bus
 import logging
+import re
 import time
+from concurrent.futures import ThreadPoolExecutor
+
+from langgraph.graph import StateGraph, START, END
+from langgraph.types import Send
+
+import agents.event_bus as event_bus
+import agents.judge as judge
+import agents.llm as llm
+import agents.team as team
+from agents.case import Case
+from agents.state import TeamState
 
 logger = logging.getLogger(__name__)
 
+# the graph:
+#
+#   lead -> specialists (all at the same time) -> skeptic -> judge
+#                                                   |          ^
+#                                                   +-> second look (one specialist, at most once)
 
-def visual_node(state: VeriFrameState) -> dict:
-    """
-    visual agent node, runs the deepfake classifier and noise check
-    """
-    frames = state.get("frames", [])
-    status = dict(state.get("agent_status", {}))
-    job_id = state.get("job_id", "")
-    
-    if job_id:
-        event_bus.publish_event(job_id, "Visual Forensics Agent", "Inspecting high-frequency noise variance and spatial artifacts...")
 
-    # if theres a valid signed C2PA saying its AI generated, synthesis already sets it to >= 0.95.
-    # the face swap ViT is the slowest step (~20s on our small cpu) and cant change that, so skip it
-    provenance = state.get("metadata", {}).get("provenance", {})
-    if provenance.get("c2pa_ai_generated") and provenance.get("c2pa_signature_valid"):
-        status["visual"] = "skipped"
-        if job_id:
-            event_bus.publish_event(job_id, "Visual Forensics Agent", "Skipped: signed C2PA credentials already declare the video AI-generated.")
-        return {"visual_score": 0.0, "visual_flagged_frames": [], "visual_per_frame": [], "agent_status": status}
+def _say(state, agent, message):
+    """shows up live on the progress page. "Completed", "Skipped" and "Failed" at the start mark an agent as finished"""
+    if state.get("job_id"):
+        event_bus.publish_event(state["job_id"], agent, message)
 
+
+def _reason(e):
+    """what we show the user. other errors than a missing llm are bugs, those details belong in the log"""
+    return str(e) if isinstance(e, llm.LLMUnavailableError) else "something went wrong"
+
+
+def _log_failure(name, e):
+    if not isinstance(e, llm.LLMUnavailableError):
+        logger.error(f"{name} failed: {e}", exc_info=True)
+
+
+def lead_node(state):
+    case, usage = state["case"], {}
+    if case.signed_as_ai:
+        _say(state, "Lead investigator", "Completed. The file has a valid signed label saying AI made it, no need to send the team.")
+        return {"plan": {"first_impression": "The file is signed as AI generated.", "questions": {}}}
+
+    _say(state, "Lead investigator", "Looking over the video and deciding who should work on it...")
     try:
-        pipe = visual_agent.load_model()
-        score, flagged, all_results = visual_agent.analyze_frames(frames, pipe)
-        if pipe == "heuristic_fallback" or visual_agent.used_heuristics_only(all_results):
-            status["visual"] = "fallback"
-        elif visual_agent.no_faces_found(all_results):
-            # no faces so the face swap model has nothing to say, leave it out instead of voting "real"
-            status["visual"] = "skipped"
-        else:
-            status["visual"] = "success"
+        plan = team.make_plan(case, usage)
+        impression = plan.first_impression
+        questions = {a.specialist: a.question for a in plan.assignments}
+    except Exception as e:  # whatever goes wrong here, the others can work without a plan
+        _log_failure("lead", e)
+        impression, questions = f"No plan from the lead: {_reason(e)}.", {"motion": team.SPECIALISTS["motion"]["question"]}
 
-        if job_id:
-            if status["visual"] == "skipped":
-                event_bus.publish_event(job_id, "Visual Forensics Agent", "Skipped: no face detected, face-swap classifier not applicable.")
-            else:
-                mode_desc = "ONNX ViT deep learning model" if status["visual"] != "fallback" else "spatial noise heuristics"
-                event_bus.publish_event(job_id, "Visual Forensics Agent", f"Completed using {mode_desc}. Fake score: {score:.2f}")
-
-        return {
-            "visual_score": score,
-            "visual_flagged_frames": flagged,
-            "visual_per_frame": all_results,
-            "agent_status": status,
-            "stream_events": [{"agent": "Visual Forensics", "message": f"Completed. Score: {score:.2f}"}]
-        }
-    except Exception as e:
-        logger.error(f"error in visual node: {e}", exc_info=True)
-        status["visual"] = "failed"
-        if job_id:
-            event_bus.publish_event(job_id, "Visual Forensics Agent", f"Failed: {e}")
-        return {
-            "visual_score": 0.0,
-            "visual_flagged_frames": [],
-            "visual_per_frame": [],
-            "agent_status": status
-        }
-
-
-def temporal_node(state: VeriFrameState) -> dict:
-    """
-    temporal agent node, checks optical flow and face landmark jitter
-    """
-    frames = state.get("frames", [])
-    status = dict(state.get("agent_status", {}))
-    job_id = state.get("job_id", "")
-
-    if job_id:
-        event_bus.publish_event(job_id, "Temporal Consistency Agent", "Running optical flow tracking and facial landmark geometry checks...")
-
-    try:
-        score, flagged_times, flow_res, face_res = temporal_agent.run_temporal_analysis(frames)
-        # really short clips dont have enough frames to measure, so skip instead of saying "consistent"
-        status["temporal"] = "success" if (flow_res or face_res) else "skipped"
-        
-        if job_id:
-            if status["temporal"] == "skipped":
-                event_bus.publish_event(job_id, "Temporal Consistency Agent", "Skipped: not enough consecutive frames to measure motion.")
-            else:
-                event_bus.publish_event(job_id, "Temporal Consistency Agent", f"Completed. Anomaly score: {score:.2f} across {len(flagged_times)} keyframes.")
-
-        return {
-            "temporal_score": score,
-            "temporal_flagged_timestamps": flagged_times,
-            "flow_results": flow_res,
-            "face_results": face_res,
-            "agent_status": status,
-            "stream_events": [{"agent": "Temporal Agent", "message": f"Completed. Anomaly score: {score:.2f}"}]
-        }
-    except Exception as e:
-        logger.error(f"error in temporal node: {e}", exc_info=True)
-        status["temporal"] = "failed"
-        if job_id:
-            event_bus.publish_event(job_id, "Temporal Consistency Agent", f"Failed: {e}")
-        return {
-            "temporal_score": 0.0,
-            "temporal_flagged_timestamps": [],
-            "flow_results": [],
-            "face_results": [],
-            "agent_status": status
-        }
-
-
-def audio_node(state: VeriFrameState) -> dict:
-    """
-    audio agent node, checks frequency cutoffs and lip sync
-    """
-    video_path = state.get("video_path", "")
-    frames = state.get("frames", [])
-    status = dict(state.get("agent_status", {}))
-    job_id = state.get("job_id", "")
-
-    logger.info(f"Audio Forensics Node started (video_path={video_path})...")
-    if job_id:
-        event_bus.publish_event(job_id, "Audio Forensics Agent", "Analyzing voice acoustics, spectral cutoffs & lip-sync...")
-
-    try:
-        score, details, has_audio = audio_agent.run_audio_analysis(video_path, frames)
-        status["audio"] = "success" if has_audio else "skipped"
-        
-        summary_msg = details.get("summary", "Audio analysis completed.")
-        logger.info(f"Audio Forensics Node result: has_audio={has_audio}, score={score:.2f}")
-        if job_id:
-            if has_audio:
-                event_bus.publish_event(job_id, "Audio Forensics Agent", f"Completed. Audio fake score: {score:.2f}. {summary_msg}")
-            else:
-                event_bus.publish_event(job_id, "Audio Forensics Agent", "No audio track present (silent clip).")
-
-        return {
-            "audio_score": score,
-            "audio_details": details,
-            "has_audio": has_audio,
-            "agent_status": status,
-            "stream_events": [{"agent": "Audio Forensics", "message": f"Completed. Score: {score:.2f}" if has_audio else "Silent clip"}]
-        }
-    except Exception as e:
-        logger.error(f"error in audio node: {e}", exc_info=True)
-        status["audio"] = "failed"
-        if job_id:
-            event_bus.publish_event(job_id, "Audio Forensics Agent", f"Failed: {e}")
-        return {
-            "audio_score": 0.0,
-            "audio_details": {},
-            "has_audio": False,
-            "agent_status": status
-        }
-
-
-def generative_node(state: VeriFrameState) -> dict:
-    """
-    generative agent node, scores whole frames for AI generated stuff.
-    the face swap ViT in visual_node cant catch sora/kling/runway videos so we need this
-    """
-    frames = state.get("frames", [])
-    status = dict(state.get("agent_status", {}))
-    job_id = state.get("job_id", "")
-
-    if job_id:
-        event_bus.publish_event(job_id, "Generative Video Agent", "Scanning frames for diffusion / AI video-model artifacts...")
-
-    empty = {"generative_score": 0.0, "generative_flagged_frames": [], "generative_per_frame": []}
-    try:
-        session = generative_agent.load_model()
-        if session is None:
-            status["generative"] = "skipped"
-            if job_id:
-                event_bus.publish_event(job_id, "Generative Video Agent", "Skipped: generative detector model not installed.")
-            return {**empty, "agent_status": status}
-
-        score, per_frame = generative_agent.analyze_frames(frames, session)
-        status["generative"] = "success"
-        scored = [r for r in per_frame if r["generated_probability"] is not None]
-        flagged = [
-            {"timestamp": r["timestamp"], "fake_confidence": r["generated_probability"]}
-            for r in sorted(scored, key=lambda r: r["generated_probability"], reverse=True)[:5]
-        ]
-        if job_id:
-            event_bus.publish_event(job_id, "Generative Video Agent", f"Completed. AI-generation score: {score:.2f}")
-        return {
-            "generative_score": score,
-            "generative_flagged_frames": flagged,
-            "generative_per_frame": per_frame,
-            "agent_status": status,
-            "stream_events": [{"agent": "Generative Video", "message": f"Completed. Score: {score:.2f}"}]
-        }
-    except Exception as e:
-        logger.error(f"error in generative node: {e}", exc_info=True)
-        status["generative"] = "failed"
-        if job_id:
-            event_bus.publish_event(job_id, "Generative Video Agent", f"Failed: {e}")
-        return {**empty, "agent_status": status}
-
-
-def router_node(state: VeriFrameState) -> dict:
-    """
-    router node, looks at the visual and temporal scores and decides how many
-    frames to send to the llm. it always goes to the llm, never skips it
-    """
-    visual_score = state.get("visual_score", 0.0)
-    temporal_score = state.get("temporal_score", 0.0)
-    status = state.get("agent_status", {})
-    job_id = state.get("job_id", "")
-
-    logger.info(f"Router check: visual_score={visual_score}, temporal_score={temporal_score}")
-
-    # if the visual model didnt really run (fallback, skipped or failed) send 4 frames to be safe
-    if status.get("visual") != "success":
-        decision = "llm_extended"
-        frame_count = 4
-        reason = f"Visual agent status '{status.get('visual', 'unknown')}'. Evaluating 4 keyframes with LLM."
-    # visual and temporal both clearly high or both clearly low
-    elif (visual_score > 0.85 and temporal_score > 0.60) or (visual_score < 0.15 and temporal_score < 0.15):
-        # still at least 3 frames. the face swap model cant see fully AI generated videos so a "clean"
-        # result from it doesnt mean the llm (our main AI video detector) should get fewer frames
-        decision = "llm_fast_consensus"
-        frame_count = 3
-        reason = "Strong CV agreement detected. Running 3-keyframe LLM verification."
+    # the lead can add specialists but not leave out the two that catch the most, and a face check needs a face
+    # the generation specialist watches the whole video and always gets the same question, that worked best
+    questions["generation"] = team.SPECIALISTS["generation"]["question"]
+    if case.face_times:
+        questions.setdefault("face", team.SPECIALISTS["face"]["question"])
     else:
-        decision = "llm_normal"
-        frame_count = 3
-        reason = "Routing to LLM ReAct Vision agent with 3 keyframe samples."
-
-    if job_id:
-        event_bus.publish_event(job_id, "LangGraph Conditional Router", reason)
-
-    logger.info(f"Router decision: {decision} (frame_count={frame_count})")
-
-    return {
-        "route_decision": decision,
-        "llm_frame_count": frame_count
-    }
+        questions.pop("face", None)
+    names = ", ".join(team.SPECIALISTS[n]["title"] for n in questions)
+    _say(state, "Lead investigator", f"Completed. {impression} Sending: {names}.")
+    return {"plan": {"first_impression": impression, "questions": questions}, "llm_usage": usage}
 
 
-def route_decision_edge(state: VeriFrameState) -> str:
-    """picks where to go after router_node"""
-    decision = state.get("route_decision", "llm_normal")
-    if decision == "skip_llm":
-        return "synthesis"
-    return "llm"
+def send_team(state):
+    """langgraph starts one copy of the specialist node per Send, all at the same time"""
+    if not state["plan"]["questions"]:
+        return "judge"
+    shared = {"case": state["case"], "job_id": state.get("job_id", "")}
+    tasks = [Send("specialist", {**shared, "task": {"name": n, "question": q}}) for n, q in state["plan"]["questions"].items()]
+    return tasks + [Send("source", shared)]
 
 
-def llm_node(state: VeriFrameState) -> dict:
-    """
-    llm node, runs the vision model with tools on the most suspicious frames
-    """
-    frames = state.get("frames", [])
-    # the most suspicious frames from either image detector go to the llm first
-    visual_flagged = sorted(
-        state.get("visual_flagged_frames", []) + _generative_result(state, wait=False).get("generative_flagged_frames", []),
-        key=lambda f: f.get("fake_confidence", 0.0), reverse=True
-    )
-    temporal_flagged = state.get("temporal_flagged_timestamps", [])
-    status = dict(state.get("agent_status", {}))
-    max_count = state.get("llm_frame_count", 8)
-    reflection_feedback = state.get("reflection_feedback", "")
-    metadata = state.get("metadata", {})
-    job_id = state.get("job_id", "")
+def specialist_node(state):
+    case, task, usage = state["case"], state["task"], {}
+    name, question = task["name"], task["question"]
+    spec = team.SPECIALISTS[name]
+    title = spec["title"]
+    before = task.get("finding")  # only there when the skeptic sent it back
+    finding = dict(before or {"title": title, "question": question})
+    _say(state, title, f"{'Second look' if before else 'Question'}: {question}")
 
-    if job_id:
-        msg = f"ReAct Vision Agent evaluating {max_count} keyframes..."
-        if reflection_feedback:
-            msg += " (Re-evaluating with self-correction feedback)"
-        event_bus.publish_event(job_id, "Cognitive Reasoning Agent", msg)
+    def on_tool(call):
+        _say(state, title, f"Uses {call.tool} at {call.timestamp:g} s {call.area}".strip())
 
-    audio_details = state.get("audio_details", {})
-    has_audio = state.get("has_audio", False)
+    try:
+        # a second look starts from zero. when we told the specialist its first answer and that the skeptic doubts
+        # it, it just gave in, also when it was right. so it doesnt know and both looks count the same
+        opinion, tools = team.investigate(name, question, case, usage, on_tool, before["opinion"] if before else None)
+        if before:
+            finding.update(first_opinion=before["opinion"], second_look=question, confirmed=judge.confirmed(before["opinion"], opinion))
+            opinion["second_score"] = opinion["fake_score"]
+            opinion["fake_score"] = round((opinion["fake_score"] + before["opinion"]["fake_score"]) / 2, 3)
+        finding.update(opinion=opinion, tools=finding.get("tools", []) + tools)
+    except Exception as e:  # one broken specialist must not stop the whole team
+        _log_failure(name, e)
+        finding.setdefault("opinion", None)
+        finding["error"] = _reason(e)
+    if not before and name in case.measuring:
+        try:
+            finding["measurement"] = case.measuring[name].result()
+        except Exception as e:
+            logger.error(f"{name} measurement failed: {e}", exc_info=True)
+            finding["measurement"], finding["error"] = None, "measurement failed"
 
-    # token counts for every api call in this run, we keep them even if the node fails later
+    said = f"{finding['opinion']['summary']}" if finding.get("opinion") else f"No opinion, {finding.get('error', 'the AI did not answer')}."
+    if finding.get("measurement") and not before:
+        said += f" {finding['measurement']['name']}: {finding['measurement']['text']}."
+    _say(state, title, f"Completed. {said}")
+    return {"findings": {name: finding}, "llm_usage": usage}
+
+
+def source_node(state):
+    _say(state, "Source and sound", "Reading the file's credentials and checking the sound...")
+    try:
+        finding = team.check_source(state["case"])
+    except Exception as e:
+        logger.error(f"source check failed: {e}", exc_info=True)
+        finding = {"summary": "The source check failed.", "error": str(e)}
+    _say(state, "Source and sound", f"Completed. {finding['summary']}")
+    return {"findings": {"source": finding}}
+
+
+def skeptic_node(state):
     usage = {}
+    if not any(f.get("opinion") for f in state["findings"].values()):
+        _say(state, "Skeptic", "Skipped: there are no opinions to check.")
+        return {"critique": {}}
+    verdict = judge.decide(state["case"], state["findings"])[0]
+    watched = (state["findings"].get("generation") or {}).get("opinion") or {}
+    # nobody knows, but the one who watched the video is quite sure. then another gemini model always watches it too
+    needs_second_opinion = verdict == "UNCERTAIN" and "model" in watched and watched["fake_score"] >= judge.CONFIRMED_FROM
+    so_far = {"AUTHENTIC": "real", "UNCERTAIN": "nothing"}.get(verdict, "fake")
+    if team.everyone_agrees(state["findings"]) == so_far:
+        # then the skeptic has nothing to do, that saves about 10 seconds
+        _say(state, "Skeptic", "Completed. Everyone agrees, so there is nothing to challenge.")
+        return {"critique": {"summary": "Everyone agrees, so there was nothing to challenge.", "reviews": [], "send_back": "nobody"}}
+    _say(state, "Skeptic", "Trying to prove the specialists wrong...")
     try:
-        suspicious = llm_agent.pick_suspicious_frames(visual_flagged, temporal_flagged, frames, max_count=max_count)
-        
-        reasoning, explanations, score, tools_used = llm_agent.analyze_with_llm(
-            suspicious, 
-            reflection_prompt=reflection_feedback, 
-            metadata=metadata, 
-            all_frames=frames,
-            audio_details=audio_details if has_audio else None,
-            usage=usage
-        )
-        status["llm"] = "success"
-
-        if job_id:
-            event_bus.publish_event(job_id, "Cognitive Reasoning Agent", f"Completed tool-calling analysis. Score: {score:.2f}. Tools invoked: {', '.join(tools_used)}")
-        
-        return {
-            "llm_score": score,
-            "llm_frame_timestamps": [round(f["timestamp"], 3) for f in suspicious],
-            "llm_reasoning": reasoning,
-            "frame_explanations": explanations,
-            "tools_used": tools_used,
-            "llm_usage": usage,
-            "agent_status": status,
-            "stream_events": [{"agent": "Cognitive Reasoning", "message": f"Completed using ReAct tools. Score: {score:.2f}"}]
-        }
-    except llm_agent.LLMUnavailableError as e:
-        logger.warning(str(e))
-        status["llm"] = "skipped"
-        if job_id:
-            event_bus.publish_event(job_id, "Cognitive Reasoning Agent", "Skipped: no LLM API key configured.")
-        return {
-            "llm_score": 0.0,
-            "llm_reasoning": str(e),
-            "frame_explanations": {},
-            "tools_used": [],
-            "agent_status": status
-        }
+        critique = team.review(state["case"], state["findings"], usage).model_dump()
     except Exception as e:
-        logger.error(f"error in llm node: {e}", exc_info=True)
-        status["llm"] = "failed"
-        if job_id:
-            event_bus.publish_event(job_id, "Cognitive Reasoning Agent", f"Failed: {e}")
-        return {
-            "llm_score": 0.0,
-            "llm_reasoning": f"LLM analysis failed: {e}",
-            "frame_explanations": {},
-            "tools_used": [],
-            "llm_usage": usage,
-            "agent_status": status
-        }
+        _log_failure("skeptic", e)
+        if not needs_second_opinion:
+            _say(state, "Skeptic", f"Skipped: {_reason(e)}.")
+            return {"critique": {}, "llm_usage": usage}
+        critique = {"summary": "The team is not sure yet.", "reviews": [], "send_back": "nobody", "question": ""}
+    if needs_second_opinion and critique["send_back"] != "generation":
+        critique.update(send_back="generation", question=team.SPECIALISTS["motion"]["question"])
+    back = critique["send_back"]
+    # it sometimes writes "why do you say ai when the model scored 0.08", that tells the specialist what to answer
+    if back != "nobody" and re.search(r"\bscore|\d\.\d", critique["question"], re.IGNORECASE):
+        critique["question"] = team.SPECIALISTS["motion" if back == "generation" else back]["question"]
+    if back != "nobody" and not team.worth_a_second_look(state["findings"].get(back) or {}):
+        critique["send_back"] = back = "nobody"
+    action = f" Sends the {team.SPECIALISTS[back]['title']} back: {critique['question']}" if back != "nobody" else ""
+    _say(state, "Skeptic", f"Completed. {critique['summary']}{action}")
+    return {"critique": critique, "llm_usage": usage}
 
 
-def reflection_node(state: VeriFrameState) -> dict:
-    """
-    reflection node, checks if the llm contradicted itself.
-    if it did we loop back to the llm node, max 2 times
-    """
-    llm_score = state.get("llm_score", 0.0)
-    frame_explanations = state.get("frame_explanations", {})
-    llm_reasoning = state.get("llm_reasoning", "")
-    reflection_count = state.get("reflection_count", 0)
-    job_id = state.get("job_id", "")
-
-    if job_id:
-        event_bus.publish_event(job_id, "Agent Reflection Node", f"Auditing agent reasoning for internal consistency (Iteration {reflection_count + 1}/2)...")
-
-    reflection_res = reflection_agent.reflect_on_analysis(llm_score, frame_explanations, llm_reasoning)
-    needs_correction = reflection_res["needs_correction"]
-    prompt = reflection_res["correction_prompt"]
-
-    # only loop 2 times max
-    if needs_correction and reflection_count < 2:
-        logger.info(f"Reflection loop triggered (iteration {reflection_count + 1})")
-        if job_id:
-            event_bus.publish_event(
-                job_id, 
-                "Agent Reflection Node", 
-                f"Contradiction detected in reasoning. Triggering self-correction loop iteration {reflection_count + 1}."
-            )
-        return {
-            "needs_correction": True,
-            "reflection_feedback": prompt,
-            "reflection_count": reflection_count + 1
-        }
-    else:
-        if job_id:
-            event_bus.publish_event(job_id, "Agent Reflection Node", "Reasoning alignment audit passed successfully.")
-        return {
-            "needs_correction": False,
-            "reflection_feedback": "",
-            "reflection_count": reflection_count
-        }
+def after_skeptic(state):
+    back = state["critique"].get("send_back", "nobody")
+    if back == "nobody":
+        return "judge"
+    task = {"name": back, "question": state["critique"]["question"], "finding": state["findings"][back]}
+    return Send("second_look", {"case": state["case"], "job_id": state.get("job_id", ""), "task": task})
 
 
-def reflection_edge(state: VeriFrameState) -> str:
-    """picks where to go after reflection_node"""
-    if state.get("needs_correction", False):
-        return "llm"  # go back to the llm node
-    return "synthesis"
+def judge_node(state):
+    _say(state, "Judge", "Adding up the evidence...")
+    case, findings = state["case"], state.get("findings", {})
+    verdict, score, evidence, scores = judge.decide(case, findings, state.get("critique"))
+    _say(state, "Judge", f"Completed. {judge.LABELS[verdict]} ({score * 100:.0f} out of 100).")
+    with_notes = [f["opinion"] for f in findings.values() if f.get("opinion") and f["opinion"]["frame_notes"]]
+    return {"report": {
+        "verdict": verdict,
+        "confidence": score,
+        "is_partial_analysis": any(f.get("error") for f in findings.values()),
+        "video_metadata": case.metadata,
+        # the notes of the most suspicious specialist go under the frames
+        "frame_level_details": {
+            str(n["timestamp"]): n["note"] for n in max(with_notes, key=lambda o: o["fake_score"])["frame_notes"]
+        } if with_notes else {},
+        "team": {
+            "lead": state["plan"],
+            "findings": findings,
+            "skeptic": state.get("critique") or {},
+            "evidence": evidence,
+            "scores": scores,
+        },
+    }}
 
 
-def synthesis_node(state: VeriFrameState) -> dict:
-    """
-    synthesis node, works out the final verdict and builds the report
-    """
-    visual_score = state.get("visual_score", 0.0)
-    temporal_score = state.get("temporal_score", 0.0)
-    audio_score = state.get("audio_score", 0.0)
-    has_audio = state.get("has_audio", False)
-    llm_score = state.get("llm_score", 0.0)
-    # get the generative result from the background, its usually done by now since the llm took a while
-    generative = _generative_result(state, wait=True)
-    generative_score = generative.get("generative_score", 0.0)
-    status = {**state.get("agent_status", {}), **generative.get("agent_status", {})}
-    job_id = state.get("job_id", "")
-
-    if job_id:
-        event_bus.publish_event(job_id, "Consensus Engine", "Synthesizing multi-agent weights and building final verdict report...")
-
-    try:
-        metadata = state.get("metadata", {})
-        verdict, confidence, normalized_weights = synthesis_agent.compute_verdict(
-            visual_score, temporal_score, llm_score, status, metadata,
-            audio_score=audio_score, has_audio=has_audio,
-            generative_score=generative_score
-        )
-        status["synthesis"] = "success"
-        
-        current_state = {**state, **generative}
-        current_state["final_verdict"] = verdict
-        current_state["final_confidence"] = confidence
-        current_state["agent_status"] = status
-        
-        report = synthesis_agent.build_report(current_state)
-        
-        if job_id:
-            event_bus.publish_event(job_id, "Consensus Engine", f"Verdict rendered: {verdict} ({confidence * 100:.1f}% confidence).")
-
-        return {
-            "final_verdict": verdict,
-            "final_confidence": confidence,
-            "report": report,
-            "generative_score": generative_score,
-            "generative_flagged_frames": generative.get("generative_flagged_frames", []),
-            "generative_per_frame": generative.get("generative_per_frame", []),
-            "timings": generative.get("timings", {}),
-            "agent_status": status,
-            "stream_events": generative.get("stream_events", []) + [{"agent": "Consensus Engine", "message": f"Verdict: {verdict} ({confidence * 100:.1f}%)"}]
-        }
-    except Exception as e:
-        logger.error(f"error in synthesis node: {e}", exc_info=True)
-        status["synthesis"] = "failed"
-        if job_id:
-            event_bus.publish_event(job_id, "Consensus Engine", f"Synthesis failed: {e}")
-        return {
-            "final_verdict": "UNCERTAIN",
-            "final_confidence": 0.0,
-            "report": {},
-            "agent_status": status
-        }
-
-
-from concurrent.futures import ThreadPoolExecutor
-
-
-# the generative detector is the slowest cv step but the llm (~4-5s) doesnt need it,
-# so we run it in the background and synthesis picks it up at the end
-_background = ThreadPoolExecutor(max_workers=2)
-
-
-def _generative_result(state, wait):
-    """gets the background generative result, with wait=False it returns {} if its not done yet"""
-    future = state.get("generative_future")
-    if future is None or (not wait and not future.done()):
-        return {}
-    return future.result()
-
-
-def cv_parallel_node(state: VeriFrameState) -> dict:
-    """
-    runs visual, temporal and audio at the same time. audio only takes ~0.4s so it finishes
-    while visual is still going. generative starts here too but synthesis_node collects it later
-    """
-    generative_future = _background.submit(_timed("generative", generative_node), state)
-
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        future_v = pool.submit(visual_node, state)
-        future_t = pool.submit(temporal_node, state)
-        future_a = pool.submit(audio_node, state)
-        
-        res_v = future_v.result()
-        res_t = future_t.result()
-        res_a = future_a.result()
-
-    merged_status = {
-        **res_v.get("agent_status", {}),
-        **res_t.get("agent_status", {}),
-        **res_a.get("agent_status", {})
-    }
-    merged_events = res_v.get("stream_events", []) + res_t.get("stream_events", []) + res_a.get("stream_events", [])
-
-    return {
-        **res_v,
-        **res_t,
-        **res_a,
-        "generative_future": generative_future,
-        "agent_status": merged_status,
-        "stream_events": merged_events
-    }
-
-
-def _timed(name, node_fn):
-    """wraps a node and adds how long it took to state["timings"][name], adds up if it runs again"""
+def _timed(name, node):
+    """measures how long a node takes. the specialists get their own names"""
     def wrapper(state):
         start = time.perf_counter()
-        result = node_fn(state)
-        timings = dict(result.get("timings", {}))
-        timings[name] = timings.get(name, 0.0) + round(time.perf_counter() - start, 3)
-        return {**result, "timings": timings}
+        result = node(state)
+        key = state["task"]["name"] if state.get("task") else name
+        for call in result.get("llm_usage", {}).get("calls", []):
+            call["agent"] = key
+        return {**result, "timings": {key: round(time.perf_counter() - start, 3)}}
     return wrapper
 
 
-# build the graph
-workflow = StateGraph(VeriFrameState)
+workflow = StateGraph(TeamState)
+workflow.add_node("lead", _timed("lead", lead_node))
+workflow.add_node("specialist", _timed("specialist", specialist_node))
+workflow.add_node("source", _timed("source", source_node))
+workflow.add_node("skeptic", _timed("skeptic", skeptic_node))
+workflow.add_node("second_look", _timed("second_look", specialist_node))
+workflow.add_node("judge", _timed("judge", judge_node))
 
-# add the nodes
-workflow.add_node("cv_parallel", _timed("cv_parallel", cv_parallel_node))
-workflow.add_node("router", _timed("router", router_node))
-workflow.add_node("llm", _timed("llm", llm_node))
-workflow.add_node("reflection", _timed("reflection", reflection_node))
-workflow.add_node("synthesis", _timed("synthesis", synthesis_node))
-
-# start with the cv agents in parallel, then the router
-workflow.add_edge(START, "cv_parallel")
-workflow.add_edge("cv_parallel", "router")
-
-# router either goes to the llm or skips straight to synthesis
-workflow.add_conditional_edges(
-    "router",
-    route_decision_edge,
-    {
-        "synthesis": "synthesis",
-        "llm": "llm"
-    }
-)
-
-# llm output goes to reflection
-workflow.add_edge("llm", "reflection")
-
-# reflection either loops back to the llm to fix things or moves on to synthesis
-workflow.add_conditional_edges(
-    "reflection",
-    reflection_edge,
-    {
-        "llm": "llm",          # this is the reflection loop
-        "synthesis": "synthesis"
-    }
-)
-
-workflow.add_edge("synthesis", END)
-
+workflow.add_edge(START, "lead")
+workflow.add_conditional_edges("lead", send_team, ["specialist", "source", "judge"])
+workflow.add_edge("specialist", "skeptic")
+workflow.add_edge("source", "skeptic")
+workflow.add_conditional_edges("skeptic", after_skeptic, ["second_look", "judge"])
+workflow.add_edge("second_look", "judge")
+workflow.add_edge("judge", END)
 compiled_graph = workflow.compile()
 
 
 def run_pipeline(frames, metadata, job_id=None, video_path=""):
-    """
-    runs the whole langgraph pipeline on a video
-    """
-    initial_state = {
-        "video_path": video_path or "",
-        "frames": frames,
-        "metadata": metadata,
-        "job_id": job_id or "",
-        "agent_status": {},
-        "reflection_count": 0
-    }
-    
+    """runs the whole team on one video and returns the report"""
     start = time.perf_counter()
-    final_state = compiled_graph.invoke(initial_state)
+    case = Case(frames, metadata, video_path)
+    with ThreadPoolExecutor(max_workers=len(team.SPECIALISTS) + 1) as pool:
+        # the models and the first look at the video dont need the lead, so they already start while it is still planning
+        if not case.signed_as_ai:
+            case.watching = pool.submit(team.first_watch, case)
+            case.measuring = {
+                name: pool.submit(spec["measure"], case) for name, spec in team.SPECIALISTS.items() if name != "face" or case.face_times
+            }
+        try:
+            final = compiled_graph.invoke({"case": case, "job_id": job_id or ""})
+        finally:
+            llm.delete_video(case.video_part)
 
-    # how long it took and what the llm cost, shows up in the report and evaluate_pipeline.py reads it
-    usage = final_state.get("llm_usage", {}) or {}
-    performance = {
+    report, usage = final["report"], final.get("llm_usage") or {}
+    report["performance"] = {
         "pipeline_seconds": round(time.perf_counter() - start, 3),
-        "stage_seconds": final_state.get("timings", {}),
+        "stage_seconds": final.get("timings", {}),
         "llm_calls": int(usage.get("llm_calls", 0)),
         "llm_input_tokens": int(sum(v for k, v in usage.items() if k.endswith("_input_tokens"))),
         "llm_output_tokens": int(sum(v for k, v in usage.items() if k.endswith("_output_tokens"))),
-        "llm_cost_usd": llm_agent.estimate_cost_usd(usage),
+        "calls": usage.get("calls", []),
+        "llm_cost_usd": llm.estimate_cost_usd(usage),
     }
-    final_state["performance"] = performance
-    if isinstance(final_state.get("report"), dict):
-        final_state["report"]["performance"] = performance
-    return final_state
+    return report
