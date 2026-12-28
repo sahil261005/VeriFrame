@@ -208,6 +208,8 @@ def _timed(name, node):
         start = time.perf_counter()
         result = node(state)
         key = state["task"]["name"] if state.get("task") else name
+        for call in result.get("llm_usage", {}).get("calls", []):
+            call["agent"] = key
         return {**result, "timings": {key: round(time.perf_counter() - start, 3)}}
     return wrapper
 
@@ -253,6 +255,7 @@ def run_pipeline(frames, metadata, job_id=None, video_path=""):
         "llm_calls": int(usage.get("llm_calls", 0)),
         "llm_input_tokens": int(sum(v for k, v in usage.items() if k.endswith("_input_tokens"))),
         "llm_output_tokens": int(sum(v for k, v in usage.items() if k.endswith("_output_tokens"))),
+        "calls": usage.get("calls", []),
         "llm_cost_usd": llm.estimate_cost_usd(usage),
     }
     return report

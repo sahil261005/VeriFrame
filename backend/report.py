@@ -32,142 +32,61 @@ def _team_section(report_dict):
         cards.append((f.get("title", "Source and sound"), rows or [f.get("summary") or f.get("error", "No result")]))
     if team["skeptic"].get("summary"):
         cards.append(("Skeptic", [team["skeptic"]["summary"]]))
-    cards.append(("Judge: evidence points (plus speaks for fake, minus for real)",
-                  [f"{e['points']:+.1f}  {e['source']}" for e in team["evidence"]]
+    cards.append(("Judge (plus points speak for fake, minus points for real)",
+                  [f"{e['points']:+.2f}  {e['source']}" for e in team["evidence"]]
                   + [", ".join(f"{judge.LABELS[judge.VERDICTS[kind]]}: {score * 100:.0f} of 100" for kind, score in team["scores"].items())]))
     body = "".join(
         f'<div class="agent-card"><div class="agent-name">{esc(title)}</div>' + "".join(f"<div>{esc(r)}</div>" for r in rows) + "</div>"
         for title, rows in cards
     )
-    return f'<div class="section"><div class="section-title">How the team decided</div>{body}</div>'
+    return f'<div class="section"><div class="section-title">What the team said</div>{body}</div>'
 
 
 def generate_pdf(report_dict: dict) -> bytes:
     """makes a pdf from the report dict, or returns the html as bytes if weasyprint isnt available"""
     
+    video = report_dict.get("video_metadata", {})
+    verdict = report_dict.get("verdict", "UNCERTAIN")
+    label = judge.LABELS.get(verdict, verdict.replace("_", " ").capitalize())
+    color = {"AUTHENTIC": "#0b7a63", "UNCERTAIN": "#96690a"}.get(verdict, "#d63a17")
+    quality = video.get("robustness_score", 1.0)
+
     # html template with inline css
     html_content = f"""
     <html>
     <head>
         <meta charset="utf-8">
-        <title>VeriFrame Analysis Report</title>
+        <title>VeriFrame report</title>
         <style>
-            body {{
-                font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;
-                color: #333;
-                margin: 40px;
-                line-height: 1.6;
-            }}
-            .header {{
-                border-bottom: 2px solid #3b82f6;
-                padding-bottom: 20px;
-                margin-bottom: 30px;
-            }}
-            .header h1 {{
-                margin: 0;
-                color: #1e3a8a;
-                font-size: 28px;
-            }}
-            .verdict-badge {{
-                display: inline-block;
-                padding: 10px 20px;
-                font-size: 18px;
-                font-weight: bold;
-                border-radius: 4px;
-                color: #fff;
-                margin-top: 15px;
-            }}
-            .badge-manipulated, .badge-ai_generated, .badge-face_swap, .badge-altered {{
-                background-color: #ef4444;
-            }}
-            .badge-authentic {{
-                background-color: #10b981;
-            }}
-            .badge-uncertain {{
-                background-color: #f59e0b;
-            }}
-            .section {{
-                margin-bottom: 30px;
-            }}
-            .section-title {{
-                font-size: 20px;
-                color: #1e3a8a;
-                border-bottom: 1px solid #e5e7eb;
-                padding-bottom: 5px;
-                margin-bottom: 15px;
-            }}
-            .meta-table {{
-                width: 100%;
-                border-collapse: collapse;
-                margin-bottom: 20px;
-            }}
-            .meta-table td, .meta-table th {{
-                padding: 8px 12px;
-                border: 1px solid #e5e7eb;
-                text-align: left;
-            }}
-            .meta-table th {{
-                background-color: #f9fafb;
-                font-weight: bold;
-                width: 30%;
-            }}
-            .agent-card {{
-                border: 1px solid #e5e7eb;
-                border-radius: 6px;
-                padding: 15px;
-                margin-bottom: 15px;
-                background-color: #f9fafb;
-            }}
-            .agent-name {{
-                font-weight: bold;
-                font-size: 16px;
-                color: #2563eb;
-                margin-bottom: 5px;
-            }}
-            .explanation-item {{
-                margin-bottom: 15px;
-                padding-left: 15px;
-                border-left: 3px solid #3b82f6;
-            }}
-            .timestamp {{
-                font-weight: bold;
-                color: #4b5563;
-            }}
+            body {{ font-family: Archivo, 'Helvetica Neue', Helvetica, Arial, sans-serif; color: #14181a; margin: 40px; line-height: 1.5; }}
+            h1 {{ font-size: 52px; line-height: 1; letter-spacing: -1.5px; margin: 18px 0 10px; color: {color}; }}
+            .header {{ border-bottom: 4px solid #14181a; padding-bottom: 20px; margin-bottom: 30px; }}
+            .section {{ margin-bottom: 34px; }}
+            .section-title {{ font-size: 24px; font-weight: bold; letter-spacing: -0.4px; margin-bottom: 12px; }}
+            .meta-table {{ border-collapse: collapse; }}
+            .meta-table th, .meta-table td {{ text-align: left; padding: 4px 28px 4px 0; vertical-align: top; }}
+            .meta-table th {{ font-weight: normal; color: #5d6668; }}
+            .agent-card {{ border-top: 1px solid #c9cecd; padding: 12px 0 16px; page-break-inside: avoid; }}
+            .agent-name, .timestamp {{ font-weight: bold; }}
+            .explanation-item {{ margin-bottom: 10px; }}
         </style>
     </head>
     <body>
         <div class="header">
-            <h1>VeriFrame Analysis Report</h1>
-            <p>Video Analysis File: {html.escape(report_dict.get('video_metadata', {}).get('filename', 'N/A'))}</p>
-            
-            <div class="verdict-badge badge-{report_dict.get('verdict', 'UNCERTAIN').lower()}">
-                VERDICT: {report_dict.get('verdict', 'UNCERTAIN').replace('_', ' ')} ({(report_dict.get('confidence', 0.0) * 100):.1f}% fake score)
-            </div>
+            <div>VeriFrame report for {html.escape(video.get('filename', 'an unnamed video'))}</div>
+            <h1>{label}</h1>
+            <div>{report_dict.get('confidence', 0.0) * 100:.0f} out of 100, where 100 is certainly fake</div>
+            <div>AI agents made this report and they can be wrong. Do not use it as the only proof against someone.</div>
         </div>
 
         <div class="section">
-            <div class="section-title">Video Metadata</div>
+            <div class="section-title">The video</div>
             <table class="meta-table">
-                <tr>
-                    <th>Duration</th>
-                    <td>{report_dict.get('video_metadata', {}).get('duration', 0.0):.2f} seconds</td>
-                </tr>
-                <tr>
-                    <th>Resolution</th>
-                    <td>{report_dict.get('video_metadata', {}).get('width', 0)}x{report_dict.get('video_metadata', {}).get('height', 0)}</td>
-                </tr>
-                <tr>
-                    <th>FPS / Frame Count</th>
-                    <td>{report_dict.get('video_metadata', {}).get('fps', 0.0):.1f} / {report_dict.get('video_metadata', {}).get('total_frames', 0)} frames</td>
-                </tr>
-                <tr>
-                    <th>Adversarial Robustness Score</th>
-                    <td>{report_dict.get('video_metadata', {}).get('robustness_score', 1.0):.2f} / 1.00</td>
-                </tr>
-                <tr>
-                    <th>Partial Analysis (Failure Fallback)</th>
-                    <td>{"Yes (some agents failed to run)" if report_dict.get('is_partial_analysis', False) else "No (all agents ran successfully)"}</td>
-                </tr>
+                <tr><th>Length</th><td>{video.get('duration', 0.0):.1f} seconds</td></tr>
+                <tr><th>Size</th><td>{video.get('width', 0)} × {video.get('height', 0)}</td></tr>
+                <tr><th>Frames</th><td>{video.get('total_frames', 0)}, {video.get('fps', 0.0):.0f} per second</td></tr>
+                <tr><th>File quality</th><td>{"High" if quality >= 0.8 else "Medium" if quality >= 0.5 else "Low"}</td></tr>
+                <tr><th>All agents finished</th><td>{"No, the verdict rests on the others" if report_dict.get('is_partial_analysis', False) else "Yes"}</td></tr>
             </table>
         </div>
 
@@ -224,12 +143,12 @@ def generate_pdf(report_dict: dict) -> bytes:
     if frame_details:
         html_content += """
         <div class="section">
-            <div class="section-title">Frame-by-Frame Forensics Notes</div>
+            <div class="section-title">Notes on single frames</div>
         """
         for ts, explanation in frame_details.items():
             html_content += f"""
             <div class="explanation-item">
-                <div class="timestamp">Frame Timestamp: {ts}s</div>
+                <div class="timestamp">{float(ts):.1f} s</div>
                 <div>{html.escape(str(explanation))}</div>
             </div>
             """

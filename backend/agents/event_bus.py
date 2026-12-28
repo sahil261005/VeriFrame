@@ -79,11 +79,3 @@ def get_events(job_id, after_index=0):
         is_done = _status.get(job_id) in ("completed", "failed")
         final_status = _status.get(job_id, "running")
     return new_events, is_done, final_status
-
-
-def cleanup_job(job_id):
-    """remove event data for a job after its been fully consumed"""
-    with _lock:
-        _events.pop(job_id, None)
-        _status.pop(job_id, None)
-        _finished_at.pop(job_id, None)

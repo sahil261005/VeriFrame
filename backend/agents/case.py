@@ -18,6 +18,7 @@ class Case:
         self.video_path = video_path
         self.measuring = {}  # specialist name -> its measurement, still running in the background
         self.watching = None  # the first look at the whole video, also running in the background
+        self.watch_usage = {}  # the model calls of that first look
         self.video_part = None  # the video for gemini, uploaded only once
         self.face_times = []
         for frame in frames:

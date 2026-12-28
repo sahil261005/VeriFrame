@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field, EmailStr, field_validator
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Literal
 from datetime import datetime
 
 
@@ -41,6 +41,10 @@ class JobStatusResponse(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class TruthRequest(BaseModel):
+    truth: Literal["AUTHENTIC", "AI_GENERATED", "FACE_SWAP", "ALTERED"]
 
 
 class FullReportResponse(BaseModel):

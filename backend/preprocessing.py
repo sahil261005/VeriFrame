@@ -3,7 +3,6 @@ import gc
 import os
 import subprocess
 import shutil
-import re
 import json
 import logging
 import numpy as np
@@ -418,34 +417,6 @@ def extract_frames(file_path, interval=1.0, target_height=480, max_frames=6):
     return frames
 
 # extract audio using ffmpeg. returns file path or None if it fails.
-def extract_audio(file_path, output_path):
-    # check if ffmpeg is installed
-    if not shutil.which("ffmpeg"):
-        logger.warning("ffmpeg command not found. skipping audio extraction.")
-        return None
-        
-    # -y overwrites, -vn drops the video, libmp3lame encodes to mp3
-    cmd = [
-        "ffmpeg", "-y", "-i", file_path,
-        "-vn",
-        "-acodec", "libmp3lame",
-        output_path
-    ]
-    
-    # if wav format is requested
-    if output_path.endswith(".wav"):
-        cmd = ["ffmpeg", "-y", "-i", file_path, "-vn", output_path]
-        
-    try:
-        # hide log spam unless we need it
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
-        if result.returncode != 0:
-            logger.error(f"ffmpeg extraction failed (maybe no audio track present): {result.stderr}")
-            return None
-        return output_path
-    except Exception as e:
-        logger.error(f"failed to execute ffmpeg subprocess: {e}", exc_info=True)
-        return None
 
 
 CLIP_SECONDS = 12

@@ -37,5 +37,5 @@ def get_db():
 # helper to create all tables
 def create_tables():
     # import models here so they get registered on Base metadata
-    import models
+    import models  # noqa: F401
     Base.metadata.create_all(bind=engine)

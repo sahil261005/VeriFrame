@@ -31,6 +31,9 @@ MODEL_ALONE = (0.65, 0.8)  # for our own model when the generation specialist co
 # the points when two different gemini models watched the video and both are this sure that it is ai. on 88 practice
 # clips that was right for 15 ai videos and wrong for 1 real one, so it counts more than one agent alone
 CONFIRMED_FROM, CONFIRMED_POINTS = 0.6, 2.25
+# the face-swap model may not know every kind of swap, so a low score from it only speaks a little against one. without
+# this a swap that the face specialist was 90% sure about came out as authentic
+FACE_MODEL_LOWEST = -0.5
 OUTSIDE_SPECIALTY = (0.3, 0.0)  # for example the face specialist saying the whole video is ai generated
 UNSUPPORTED = 0.5  # in our tests half of the opinions that the skeptic called unsupported were wrong, so they count half
 # the most points one agent can add or take away, so that one that is badly wrong has less power over the verdict
@@ -67,7 +70,8 @@ def _evidence_for(kind, case, findings, critique):
         measured, opinion = finding.get("measurement"), finding.get("opinion")
         if measured and MODEL_WEIGHTS.get(name, [None])[0] == kind:
             weight = MODEL_ALONE if name == "generation" and not opinion else MODEL_WEIGHTS[name][1:]
-            add(measured["name"], _points(kind, measured["score"], *weight), measured["text"])
+            points = _points(kind, measured["score"], *weight)
+            add(measured["name"], max(points, FACE_MODEL_LOWEST) if name == "face" else points, measured["text"])
         if opinion:
             suspects = opinion["claim"] if opinion["fake_score"] >= 0.5 and opinion["claim"] in VERDICTS else None
             weight = weights.get(kind) or (OUTSIDE_SPECIALTY if suspects == kind else None)

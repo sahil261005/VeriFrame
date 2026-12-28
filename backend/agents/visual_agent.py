@@ -6,7 +6,6 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 import agents.faces as faces
 import agents.onnx_models as onnx_models
-import agents.remote_detector as remote_detector
 import config
 
 logger = logging.getLogger(__name__)
@@ -14,10 +13,6 @@ logger = logging.getLogger(__name__)
 # path to the quantized onnx model, its 83 MB in INT8
 MODEL_DIR = os.path.join(os.path.dirname(__file__), "..", "model_onnx")
 ONNX_MODEL_PATH = os.path.join(MODEL_DIR, "model_quantized.onnx")
-
-# by default (and in prod) the face swap ViT runs from the local onnx file in model_onnx/
-# if GEN_API_URL is set we send frames to the external service instead so the server doesnt load the model
-FACESWAP_BACKEND = os.environ.get("FACESWAP_BACKEND", "remote" if remote_detector.GEN_API_URL else "local")
 
 # these have to match model_onnx/preprocessor_config.json, not the usual imagenet numbers
 _MEAN = np.array([0.5, 0.5, 0.5], dtype=np.float32)
@@ -30,13 +25,24 @@ MIN_FACE_SIZE = 24
 MAX_FACE_FRAMES = 3
 
 
-def frame_has_face(img_array):
-    """
-    true if theres at least one big enough face in the frame.
-    we still classify the full frame, cropping to the face made real LFW photos come out ~90% fake
-    """
+# the model was trained on pictures of single faces. in a whole video frame the face is so small that it found 0 of 45
+# fake faces, and a tight crop called half of the real videos fake. a square 2.5 times as big as the face with this cut-off
+# found 43 of 44 fake faces, and 3 of 29 real practice clips with a face scored above it
+CROP_SIZE = 2.5
+CUT_OFF = 2.0
+
+
+def face_crop(img_array):
+    """a square around the biggest face, None if there is no face that is big enough"""
     found = faces.find_faces(img_array)
-    return bool(found) and found[0][0] >= MIN_FACE_SIZE
+    if not found or found[0][0] < MIN_FACE_SIZE:
+        return None
+    size, points = found[0]
+    h, w = img_array.shape[:2]
+    half = min(CROP_SIZE * size / 2, h / 2, w / 2)
+    x, y = points.mean(axis=0)
+    x, y = min(max(x, half), w - half), min(max(y, half), h - half)  # stay inside the picture
+    return img_array[int(y - half):int(y + half), int(x - half):int(x + half)]
 
 
 def preprocess_frame(img_array):
@@ -63,7 +69,7 @@ def preprocess_frame(img_array):
 
 def run_onnx_inference(img_array, session):
     """
-    runs the ViT on one frame and returns the fake score, 0.0 is real and 1.0 is fake
+    runs the ViT on one face and returns the fake score, 0.0 is real, 1.0 is fake and 0.5 is exactly the cut-off
     """
     try:
         input_tensor = preprocess_frame(img_array)
@@ -72,13 +78,7 @@ def run_onnx_inference(img_array, session):
         output = session.run(None, {input_name: input_tensor})
         logits = output[0][0]  # [real_logit, fake_logit]
 
-        # softmax, subtract the max first so exp doesnt overflow
-        exp_logits = np.exp(logits - np.max(logits))
-        probs = exp_logits / exp_logits.sum()
-
-        # index 1 is the fake class
-        fake_score = float(probs[1])
-        return fake_score
+        return float(1.0 / (1.0 + np.exp(CUT_OFF - (logits[1] - logits[0]))))
 
     except Exception as e:
         logger.warning(f"ONNX inference failed: {e}")
@@ -108,15 +108,12 @@ def calculate_heuristic_score(img_array, noise_var):
     return min(max(base_score, 0.05), 0.95)
 
 
-def _model_scores(frames):
-    """face swap scores from the hosted service or the local model, None for a frame that failed"""
-    if FACESWAP_BACKEND == "remote":
-        return remote_detector.post_frames("/faceswap", frames)
-
-    # frames run in parallel, one thread each
+def _model_scores(crops):
+    """face swap scores, None for a face that failed"""
+    # faces run in parallel, one thread each
     def score_all(session):
-        with ThreadPoolExecutor(max_workers=min(len(frames), 6, config.CPU_THREADS)) as pool:
-            return list(pool.map(lambda f: run_onnx_inference(f["image"], session), frames))
+        with ThreadPoolExecutor(max_workers=min(len(crops), 6, config.CPU_THREADS)) as pool:
+            return list(pool.map(lambda crop: run_onnx_inference(crop, session), crops))
     return onnx_models.run_with_model(ONNX_MODEL_PATH, score_all)
 
 
@@ -125,25 +122,23 @@ def analyze_frames(frames):
     if not frames:
         return 0.0, [], []
 
-    has_face = [frame_has_face(f["image"]) for f in frames]
-    if sum(has_face) > MAX_FACE_FRAMES:  # the first, the middle and the last one with a face
-        with_face = [f for f, found in zip(frames, has_face) if found]
-        frames = [with_face[0], with_face[len(with_face) // 2], with_face[-1]]
-        has_face = [True] * MAX_FACE_FRAMES
-    with_face = [f for f, found in zip(frames, has_face) if found]
+    found = [(f, face_crop(f["image"])) for f in frames]
+    with_face = [(f, crop) for f, crop in found if crop is not None]
+    if len(with_face) > MAX_FACE_FRAMES:  # the first, the middle and the last one with a face
+        found = with_face = [with_face[0], with_face[len(with_face) // 2], with_face[-1]]
     scores = [None] * len(with_face)
     if with_face:
         try:
-            scores = _model_scores(with_face)
+            scores = _model_scores([crop for _, crop in with_face])
         except Exception as e:
             # use the noise heuristic so the whole agent doesnt fail
             logger.warning(f"face-swap model unavailable, using heuristics: {e}")
 
     remaining = iter(scores)
     per_frame_results = []
-    for f, found in zip(frames, has_face):
+    for f, crop in found:
         base = {"timestamp": f["timestamp"], "noise_variance": f.get("noise_variance", 0)}
-        if not found:
+        if crop is None:
             # the face swap model cant tell us anything about this frame
             per_frame_results.append({**base, "fake_confidence": 0.0, "label": "no_face", "face_found": False})
             continue

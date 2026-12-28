@@ -212,8 +212,7 @@ def watch(question, case, usage, before=None):
 
 def first_watch(case):
     """the first look at the video always has the same question, so it can start while the lead is still planning"""
-    usage = {}
-    return watch("", case, usage), usage
+    return watch("", case, case.watch_usage)
 
 
 def investigate(name, question, case, usage, on_tool, before=None):
@@ -228,9 +227,10 @@ def investigate(name, question, case, usage, on_tool, before=None):
         try:
             if before or not case.watching:
                 return watch(question, case, usage, before), ["watch_video"]
-            opinion, used = case.watching.result()
-            usage.update(used)
-            return opinion, ["watch_video"]
+            try:
+                return case.watching.result(), ["watch_video"]
+            finally:  # also when it failed, those calls count too
+                usage.update(case.watch_usage)
         except Exception as e:
             logger.warning(f"nobody could watch the video, looking at the keyframes instead: {str(e)[:200]}")
     spec = SPECIALISTS[name]

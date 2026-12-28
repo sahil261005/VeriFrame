@@ -1,6 +1,6 @@
 # the shared state langgraph passes between the agents. keys that arent declared here get dropped silently
 
-from typing import TypedDict, List, Dict, Any, Annotated
+from typing import TypedDict, Dict, Any, Annotated
 
 
 def merge(left, right):
@@ -9,10 +9,10 @@ def merge(left, right):
 
 
 def add_up(left, right):
-    """adds numbers per key, for timings and token counts since agents can run more than once"""
+    """adds numbers (or lists) per key, for timings and model calls since agents can run more than once"""
     total = dict(left or {})
     for key, value in (right or {}).items():
-        total[key] = total.get(key, 0) + value
+        total[key] = total[key] + value if key in total else value
     return total
 
 
@@ -25,4 +25,4 @@ class TeamState(TypedDict, total=False):
     critique: Dict[str, Any]       # what the skeptic said
     report: Dict[str, Any]
     timings: Annotated[Dict[str, float], add_up]
-    llm_usage: Annotated[Dict[str, float], add_up]
+    llm_usage: Annotated[Dict[str, Any], add_up]

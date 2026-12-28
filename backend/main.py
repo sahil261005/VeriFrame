@@ -1,9 +1,7 @@
 import os
-import shutil
 import base64
 import json
 from datetime import datetime
-from typing import List
 import logging
 import time
 from dotenv import load_dotenv
@@ -91,7 +89,6 @@ import threading
 import agents.visual_agent as visual_agent
 import agents.generative_agent as generative_agent
 import agents.faces as faces
-import agents.remote_detector as remote_detector
 
 
 def _fail_orphaned_jobs():
@@ -129,8 +126,6 @@ def startup_event():
     """clean up after the last run. the models arent loaded here, each one is loaded when its agent runs"""
     _fail_orphaned_jobs()
     _clear_old_uploads()
-    # wake up the hosted detector service if one is set up
-    threading.Thread(target=remote_detector.warm_up, daemon=True).start()
 
 
 @app.get("/health")
@@ -453,6 +448,16 @@ async def stream_job_events(job_id: str):
     )
 
 
+def _own_job(job_id, db, user):
+    """the job, but only if it belongs to this user"""
+    job = db.query(models.AnalysisJob).filter(models.AnalysisJob.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Analysis job not found")
+    if job.user_id != user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to view this analysis report")
+    return job
+
+
 @app.get("/analysis/{job_id}", response_model=schemas.FullReportResponse)
 def get_analysis(
     job_id: str,
@@ -460,19 +465,7 @@ def get_analysis(
     current_user: models.User = Depends(auth.get_current_user)
 ):
     """get the analysis report for a job"""
-    job = db.query(models.AnalysisJob).filter(models.AnalysisJob.id == job_id).first()
-    if not job:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Analysis job not found"
-        )
-        
-    # make sure this job belongs to the user
-    if job.user_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Not authorized to view this analysis report"
-        )
+    job = _own_job(job_id, db, current_user)
         
     # the db stores these as json text so turn them back into dicts
     report_dict = json.loads(job.report_json) if job.report_json else None
@@ -493,6 +486,21 @@ def get_analysis(
     )
 
 
+@app.post("/analysis/{job_id}/truth", status_code=status.HTTP_204_NO_CONTENT)
+def save_truth(
+    job_id: str,
+    answer: schemas.TruthRequest,
+    db: Session = Depends(database.get_db),
+    current_user: models.User = Depends(auth.get_current_user)
+):
+    """the user tells us what the video really was. the evidence is saved in the report too, so the judge can be checked with it later"""
+    job = _own_job(job_id, db, current_user)
+    if job.status != "completed":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This check is not done yet")
+    job.report_json = json.dumps({**json.loads(job.report_json or "{}"), "truth": answer.truth})
+    db.commit()
+
+
 @app.get("/report/{job_id}/pdf")
 def get_report_pdf(
     job_id: str,
@@ -500,19 +508,7 @@ def get_report_pdf(
     current_user: models.User = Depends(auth.get_current_user)
 ):
     """download the report as a pdf"""
-    job = db.query(models.AnalysisJob).filter(models.AnalysisJob.id == job_id).first()
-    if not job:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Analysis job not found"
-        )
-        
-    # make sure this job belongs to the user
-    if job.user_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Not authorized to access this report"
-        )
+    job = _own_job(job_id, db, current_user)
         
     if job.status != "completed":
         raise HTTPException(
