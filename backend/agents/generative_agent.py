@@ -10,9 +10,9 @@ import config
 # shrunk to int8, 23 MB. credits for the models its based on are in model_ai_video/CREDITS.txt
 MODEL_PATH = os.path.join(os.path.dirname(__file__), "..", "model_ai_video", "model_quantized.onnx")
 
-# the model outputs any number, higher means more AI. 3 of the 44 real validation clips scored above this
-# those clips are separate from the 50 benchmark videos
-CUT_OFF = 0.001
+# the model outputs any number, higher means more AI. 6 of 88 real clips scored above this (44 validation clips, each
+# clean and in low quality). those clips are separate from the 50 benchmark videos
+CUT_OFF = 0.026
 
 # same mean and std the model was trained with
 _MEAN = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32)

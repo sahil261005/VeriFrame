@@ -10,7 +10,7 @@ Teacher: GPTTrace video detector v8, used to score the training frames
 https://huggingface.co/nakas/gpttrace-video-v8
 CC BY-SA 4.0, https://creativecommons.org/licenses/by-sa/4.0/
 
-Training clips: 400 clips from https://huggingface.co/datasets/nakas/gpttrace-video-v1
+Training clips: 1,579 clips (1,260 to learn from, 319 for validation) from https://huggingface.co/datasets/nakas/gpttrace-video-v1
 The clips themselves are not part of this repository.
 
 Because the teacher is CC BY-SA 4.0, this model file is shared under CC BY-SA 4.0 too.
