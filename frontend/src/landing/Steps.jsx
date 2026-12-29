@@ -49,7 +49,7 @@ const STEPS = [
   },
   {
     title: 'Shrink it to 23 MB',
-    text: 'Every weight is stored in 8 bits, not 32. Now it fits next to everything else on a server with 512 MB of memory.',
+    text: 'Every weight is stored in 8 bits, not 32, so the file gets 74% smaller. Now it fits next to everything else on a server with 512 MB of memory.',
     show: (
       <ul className="sizes">
         {SIZES.map(([name, mb]) => <li key={name}><span>{name}</span><i style={{ width: `${(mb / 1200) * 100}%` }} /><strong>{mb.toLocaleString('en')} MB</strong></li>)}
