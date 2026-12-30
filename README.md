@@ -84,7 +84,7 @@ Gemini describes a video well but misses many of the fine traces that generators
 
 ![319 validation clips before and after the training](docs/images/training_effect.gif)
 
-Every card is one of 319 clips that were kept out of the training, squeezed like in a messenger app. Before the training the model caught 30 of the 156 AI clips, after it 119.
+Every card is one of 319 clips that were kept out of the training, squeezed like in a messenger app. The model caught 30 of the 156 AI clips before training and 119 after training.
 
 1. **Data:** 1,579 clips from almost 40 generators and many real sources, 1,260 to learn from and 319 for validation. Each one is in there clean and squeezed.
 2. **Knowledge distillation:** a detector with 304 million weights is the teacher. My model learns the right answer and how sure the teacher was.
