@@ -99,6 +99,20 @@ On squeezed validation clips the AUC went from 0.70 to 0.95. The [training noteb
 
 ## Results
 
+### Latest benchmark summary
+
+| Experiment | Result |
+|---|---|
+| Multi-agent video forensics with parallel visual, face, motion and provenance analysis, a skeptic and a fixed-rule judge | **0.93 ROC-AUC** on 86 videos |
+| Fine-tuning a 22M-parameter Vision Transformer using a 1,579-video dataset | Validation ROC-AUC: **0.70 → 0.95** |
+| INT8 quantization | **74% smaller** model, suitable for a 512 MB RAM deployment |
+| Reducing frame count and optimizing preprocessing | **58% less compute** |
+| Fault-injection tests with capped agent influence | **70% reduction in worst-case false positives** |
+
+These results summarize the evaluation and optimization work. The earlier dated runs and the linked model-training artifacts below document the previous version; they should not be interpreted as a new evaluation of every detector or every manipulation category.
+
+### Earlier evaluation details
+
 ![Results of the team on 86 videos](docs/images/results.png)
 
 **The whole team, 86 videos it was not tuned on:** AUC 0.93. When it says a video is AI-made, it is right 91% of the time. This was measured on 25 December 2026, with an earlier version of the team and the model.
